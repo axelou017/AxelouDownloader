@@ -62,6 +62,28 @@ fn main() -> eframe::Result<()> {
             }
         }
     }
+    // Mode test caché : AXD_TEST_UPDATE vérifie la dernière Release et l'installe sans fenêtre.
+    if let Some(out) = std::env::var_os("AXD_TEST_UPDATE") {
+        use update::UpdState;
+        let st = update::new_state();
+        let ctx = egui::Context::default();
+        let wait = |st: &update::Upd| loop {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let s = st.lock().unwrap().clone();
+            if !matches!(s, UpdState::Checking | UpdState::Downloading(_)) {
+                return s;
+            }
+        };
+        update::check(st.clone(), ctx.clone());
+        let mut s = wait(&st);
+        let found = format!("{s:?}");
+        if let UpdState::Available { url, .. } = s.clone() {
+            update::install(st.clone(), url, ctx.clone());
+            s = wait(&st);
+        }
+        let _ = std::fs::write(PathBuf::from(out), format!("check={found}\nfinal={s:?}\n"));
+        return Ok(());
+    }
     // Lien venu du navigateur (axeloudl://...) ou simple lancement.
     let incoming = std::env::args().skip(1).find_map(|a| link::parse_arg(&a));
     // Déjà ouverte ? On lui passe le lien (ou on la ramène devant) et on s'arrête.
