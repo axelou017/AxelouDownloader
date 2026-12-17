@@ -1065,7 +1065,7 @@ impl App {
                         self.api_key = Some(k);
                         self.key_msg = Some((now, "CLÉ ENREGISTRÉE"));
                     }
-                    None => self.key_msg = Some((now, "COPIE D'ABORD TA CLÉ REPLICATE")),
+                    None => self.key_msg = Some((now, "COPIE D'ABORD TA CLÉ API")),
                 }
             }
             self.save();

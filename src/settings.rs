@@ -265,7 +265,7 @@ impl App {
                 }
 
                 y = bottom + 18.0;
-                header(ui, rx, y, "CLÉ API REPLICATE (UPSCALE EN LIGNE)");
+                header(ui, rx, y, "CLÉ API UPSCALE (REPLICATE OU MAGIC HOUR)");
                 y += 26.0;
                 let key_txt = match &self.api_key {
                     Some(k) => {
@@ -288,7 +288,7 @@ impl App {
                                 self.api_key = Some(k);
                                 self.key_msg = Some((now, "CLÉ ENREGISTRÉE"));
                             }
-                            None => self.key_msg = Some((now, "COPIE D'ABORD TA CLÉ REPLICATE")),
+                            None => self.key_msg = Some((now, "COPIE D'ABORD TA CLÉ API")),
                         }
                     }
                     self.save();

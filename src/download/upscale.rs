@@ -101,7 +101,12 @@ pub(super) fn upscale(file: &Path, ffmpeg: &Path, opts: &Opts, h: &Handle, i: us
         note(h, &format!("UPSCALE IMPOSSIBLE : {err}"));
         return Ok(());
     };
-    match api_upscale(file, ffmpeg, &p, target, key, h, i, n) {
+    let res = if key.starts_with("mhk_") {
+        mh_upscale(file, ffmpeg, &p, target, key, h, i, n)
+    } else {
+        api_upscale(file, ffmpeg, &p, target, key, h, i, n)
+    };
+    match res {
         Ok(()) => {
             note(h, "UPSCALE FAIT EN LIGNE");
             Ok(())
@@ -641,7 +646,12 @@ fn api_upscale(
         std::io::copy(&mut rd, &mut f).map_err(|e| format!("RÉCUPÉRATION COUPÉE ({e})"))?;
     }
 
-    // remet le son d'origine
+    finish_api(&up, file, ffmpeg, p, h, i, n)
+}
+
+/// Remet le son d'origine sur la vidéo agrandie reçue de l'API puis remplace le fichier.
+fn finish_api(up: &Path, file: &Path, ffmpeg: &Path, p: &Probe, h: &Handle, i: usize, n: usize) -> Result<(), String> {
+    let up = up.to_path_buf();
     let tmp = file.with_extension("axdup.mp4");
     let mut cmd = Command::new(ffmpeg);
     cmd.args(["-hide_banner", "-v", "error", "-y", "-i"]).arg(&up).arg("-i").arg(file);
@@ -664,6 +674,129 @@ fn api_upscale(
     std::fs::rename(&tmp, file).map_err(|e| e.to_string())?;
     // le résultat peut arriver dans un format mal lu : même contrôle qu'au téléchargement
     fix_video(file, ffmpeg, h, i, n)
+}
+
+// ----- API Magic Hour -----
+
+const MH_API: &str = "https://api.magichour.ai/v1";
+
+fn mh_err(e: ureq::Error) -> String {
+    match e {
+        ureq::Error::StatusCode(402) => "MAGIC HOUR : PLUS DE CRÉDIT (FORFAIT PAYANT REQUIS)".into(),
+        ureq::Error::StatusCode(422) => "MAGIC HOUR : DEMANDE REFUSÉE (FORFAIT PAYANT REQUIS ?)".into(),
+        other => api_err(other),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mh_upscale(
+    file: &Path,
+    ffmpeg: &Path,
+    p: &Probe,
+    target: u32,
+    key: &str,
+    h: &Handle,
+    i: usize,
+    n: usize,
+) -> Result<(), String> {
+    let tag = if n > 1 { format!(" {}/{n}", i + 1) } else { String::new() };
+    set(h, |s| {
+        s.label = format!("ENVOI À MAGIC HOUR{tag}");
+        s.busy_bar = true;
+        s.info.clear();
+    });
+    let auth = format!("Bearer {key}");
+
+    // adresse d'envoi
+    let r = ureq::post(&format!("{MH_API}/files/upload-urls"))
+        .header("Authorization", &auth)
+        .header("Content-Type", "application/json")
+        .send(r#"{"items":[{"type":"video","extension":"mp4"}]}"#.as_bytes())
+        .map_err(mh_err)?;
+    let txt = read_body(r)?;
+    let upload_url = json_str(&txt, "upload_url").ok_or("MAGIC HOUR : ENVOI IMPOSSIBLE")?;
+    let file_path = json_str(&txt, "file_path").ok_or("MAGIC HOUR : ENVOI IMPOSSIBLE")?;
+
+    // envoi de la vidéo
+    let data = std::fs::read(file).map_err(|e| e.to_string())?;
+    ureq::put(&upload_url)
+        .header("Content-Type", "video/mp4")
+        .send(&data[..])
+        .map_err(|e| format!("ENVOI À MAGIC HOUR RATÉ ({e})"))?;
+    drop(data);
+
+    // lancement
+    let res = if target > 1440 {
+        "4k"
+    } else if target > 1080 {
+        "2k"
+    } else if target > 720 {
+        "1080p"
+    } else {
+        "720p"
+    };
+    let end = (p.duration.max(1.0) * 1000.0).round() / 1000.0;
+    let fp = file_path.replace('\\', "\\\\").replace('"', "\\\"");
+    let payload = format!(
+        r#"{{"name":"AxelouDownloader","assets":{{"video_file_path":"{fp}"}},"resolution":"{res}","start_seconds":0,"end_seconds":{end}}}"#
+    );
+    let idem = format!("axd-{:016x}", fastrand::u64(..));
+    let r = ureq::post(&format!("{MH_API}/ai-video-upscaler"))
+        .header("Authorization", &auth)
+        .header("Content-Type", "application/json")
+        .header("Idempotency-Key", &idem)
+        .send(payload.as_bytes())
+        .map_err(mh_err)?;
+    let txt = read_body(r)?;
+    let id = json_str(&txt, "id").ok_or("MAGIC HOUR : LANCEMENT RATÉ")?;
+
+    // attente du résultat
+    let started = std::time::Instant::now();
+    let output = loop {
+        if sleep_or_cancel(h, 3) {
+            return Err("__CANCEL__".into());
+        }
+        let r = ureq::get(&format!("{MH_API}/video-projects/{id}"))
+            .header("Authorization", &auth)
+            .call()
+            .map_err(mh_err)?;
+        let txt = read_body(r)?;
+        let status = json_str(&txt, "status").unwrap_or_default();
+        match status.as_str() {
+            "complete" => {
+                let at = txt.find("\"downloads\"").ok_or("MAGIC HOUR : RÉSULTAT VIDE")?;
+                break json_str(&txt[at..], "url").ok_or("MAGIC HOUR : RÉSULTAT VIDE")?;
+            }
+            "error" | "canceled" => {
+                let why = json_str(&txt, "message").unwrap_or_else(|| "ÉCHEC (CRÉDITS RENDUS)".into());
+                return Err(format!("MAGIC HOUR : {}", clip_str(&why, 60)));
+            }
+            _ => {}
+        }
+        let el = started.elapsed().as_secs();
+        if el > 3 * 3600 {
+            return Err("MAGIC HOUR : TROP LONG".into());
+        }
+        set(h, |s| {
+            s.label = format!("UPSCALE MAGIC HOUR{tag}");
+            s.busy_bar = true;
+            s.info = format!("EN COURS · {}:{:02}", el / 60, el % 60);
+        });
+    };
+
+    // récupération
+    set(h, |s| {
+        s.label = format!("RÉCUPÉRATION UPSCALE{tag}");
+        s.info.clear();
+    });
+    let up = tmp_dir().join("api_upscale.mp4");
+    {
+        let mut r = ureq::get(&output).call().map_err(api_err)?;
+        let mut rd = r.body_mut().with_config().limit(u64::MAX).reader();
+        let mut f = std::fs::File::create(&up).map_err(|e| e.to_string())?;
+        std::io::copy(&mut rd, &mut f).map_err(|e| format!("RÉCUPÉRATION COUPÉE ({e})"))?;
+    }
+    finish_api(&up, file, ffmpeg, p, h, i, n)
 }
 
 fn clip_str(s: &str, max: usize) -> String {
