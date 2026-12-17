@@ -37,7 +37,7 @@ h1 span.flap{animation:flap .07s steps(1)}
 section{margin-top:72px}
 h2{font-family:Silk;font-size:14px;letter-spacing:.1em;margin-bottom:18px}
 h2::before{content:"> "}
-.tabs{display:none;grid-template-columns:repeat(4,1fr);margin-top:56px;border-bottom:2px solid var(--ink)}
+.tabs{display:none;grid-template-columns:repeat(5,1fr);margin-top:56px;border-bottom:2px solid var(--ink)}
 .tabbed .tabs{display:grid}
 .tab{position:relative;font-family:Silk;font-size:clamp(9px,2.6vw,13px);letter-spacing:.08em;color:var(--mute);background:#fff;border:2px solid var(--ink);border-bottom:0;margin-right:-2px;padding:12px 2px 10px;cursor:pointer}
 .tab:last-child{margin-right:0}
@@ -85,12 +85,13 @@ a:focus-visible{outline:2px dashed var(--ink);outline-offset:4px}
   <div class="cta" id="cta">
     <a class="btn a" id="dl" href="AxelouDownloader.exe" download>TÉLÉCHARGER POUR WINDOWS</a>
     <div class="bar"><i></i></div>
-    <p class="meta a">v1.1 · Windows 10/11 · 5,7 Mo · gratuit</p>
+    <p class="meta a">v1.2 · Windows 10/11 · 5,5 Mo · gratuit</p>
   </div>
 
   <div class="tabs" role="tablist" aria-label="Infos sur l'app">
     <button class="tab a" role="tab" id="tb-formats" aria-controls="formats" aria-selected="true">FORMATS</button>
     <button class="tab a" role="tab" id="tb-upscale" aria-controls="upscale" aria-selected="false" tabindex="-1">UPSCALE</button>
+    <button class="tab a" role="tab" id="tb-reglages" aria-controls="reglages" aria-selected="false" tabindex="-1">RÉGLAGES</button>
     <button class="tab a" role="tab" id="tb-extension" aria-controls="extension" aria-selected="false" tabindex="-1">EXTENSION</button>
     <button class="tab a" role="tab" id="tb-aide" aria-controls="aide" aria-selected="false" tabindex="-1">AIDE</button>
   </div>
@@ -117,7 +118,17 @@ a:focus-visible{outline:2px dashed var(--ink);outline-offset:4px}
         <div><b>X2</b><span>deux fois plus nette</span></div>
         <div><b>4K</b><span>monte la vidéo en 2160p</span></div>
       </div>
-      <p class="txt a">Pour les vidéos en MP4. L'upscale tourne sur ta carte graphique avec Real-ESRGAN, sans rien envoyer en ligne. Si ton PC n'y arrive pas, tu peux coller une clé Replicate dans le menu : l'app passe alors par leur service en ligne (payant chez eux, quelques centimes par vidéo).</p>
+      <p class="txt a">Pour les vidéos en MP4. L'upscale tourne sur ta carte graphique avec Real-ESRGAN, sans rien envoyer en ligne. Si ton PC n'y arrive pas, tu peux coller une clé Replicate dans les paramètres : l'app passe alors par leur service en ligne (payant chez eux, quelques centimes par vidéo).</p>
+    </section>
+
+    <section class="pane" id="reglages" role="tabpanel" aria-labelledby="tb-reglages">
+      <h2 class="ph">RÉGLAGES</h2>
+      <div class="fmts a">
+        <div><b>POIDS</b><span>affiché à la fin, ou un maximum à ne pas dépasser</span></div>
+        <div><b>NOMS</b><span>{titre}, {chaine}, {date}, {qualite}…</span></div>
+        <div><b>MAJ</b><span>l'app se met à jour toute seule</span></div>
+      </div>
+      <p class="txt a">Bouton PARAMÈTRES en bas de l'app. Choisis un poids maximum (10, 25, 50 Mo ou le tien) et l'app compresse la vidéo pour qu'elle tienne dedans, pratique pour Discord ou un mail. Tu y règles aussi le dossier de sortie, la qualité par défaut et le nom des fichiers. Quand une nouvelle version sort, l'app te demande avant de l'installer, et tu peux couper ça. Le code est public sur <a href="https://github.com/axelou017/AxelouDownloader">GitHub</a>.</p>
     </section>
 
     <section class="pane" id="extension" role="tabpanel" aria-labelledby="tb-extension">
