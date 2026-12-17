@@ -1,0 +1,11 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "axelou-downloader",
+  "compatibility_date": "2026-12-08",
+  "assets": {
+    "directory": "site"
+  },
+  "routes": [
+    { "pattern": "dl.axelou.dev", "custom_domain": true }
+  ]
+}

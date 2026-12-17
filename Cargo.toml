@@ -1,0 +1,28 @@
+﻿[package]
+name = "axelou_downloader"
+version = "1.2.0"
+edition = "2021"
+
+[[bin]]
+name = "AxelouDownloader"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
+ureq = "3"
+serde_json = "1"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+rfd = "0.18"
+fastrand = "2"
+arboard = { version = "3.7", default-features = false }
+winreg = "0.55"
+
+[build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

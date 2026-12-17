@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AxelouDownloader</title>
+<meta name="description" content="Petit logiciel Windows pour télécharger une vidéo YouTube ou un titre Spotify en MP4, MP3 ou WAV.">
+<script>if(!matchMedia('(prefers-reduced-motion: reduce)').matches)document.documentElement.classList.add('js')</script>
+<link rel="icon" href="favicon.ico">
+<style>
+@font-face{font-family:Silk;src:url(fonts/Silkscreen-Bold.ttf) format("truetype");font-display:block}
+@font-face{font-family:Dep;src:url(fonts/DepartureMono-Regular.otf) format("opentype");font-display:swap}
+*{box-sizing:border-box;margin:0;padding:0}
+:root{--ink:#111;--mute:#8a8a8a;--line:#111}
+html{background:#fff;color:var(--ink)}
+body{font-family:Dep,ui-monospace,monospace;font-size:15px;line-height:1.6;min-height:100vh;display:flex;flex-direction:column;align-items:center;-webkit-font-smoothing:none;image-rendering:pixelated}
+main{width:min(720px,92vw);padding:9vh 0 48px;flex:1;position:relative;z-index:1}
+h1{font-family:Silk;font-weight:700;font-size:clamp(16px,5.4vw,58px);letter-spacing:.02em;line-height:1;text-align:center;white-space:nowrap}
+h1 span{display:inline-block;cursor:default;text-align:center}
+h1 span.flap{animation:flap .07s steps(1)}
+@keyframes flap{0%{transform:scaleY(.2)}50%{transform:scaleY(.6)}}
+.js .a{visibility:hidden}
+.js .a.on{visibility:visible}
+.sub{text-align:center;color:var(--mute);margin-top:18px}
+.cta{display:flex;flex-direction:column;align-items:center;gap:14px;margin-top:40px}
+.btn{position:relative;display:inline-block;white-space:nowrap;font-family:Silk;font-size:18px;letter-spacing:.06em;color:#fff;background:var(--ink);text-decoration:none;padding:18px 30px;border:2px solid var(--ink);transition:transform .12s steps(3)}
+.btn::after{content:"";position:absolute;inset:0;transform:translate(0,0);z-index:-1;background-image:radial-gradient(var(--ink) 1px,transparent 1.2px);background-size:4px 4px;transition:transform .12s steps(3)}
+.btn:hover{transform:translate(-3px,-3px)}
+.btn:hover::after{transform:translate(9px,9px)}
+.btn:active{transform:translate(2px,2px);transition:none}
+.btn:active::after{transform:translate(0,0);transition:none}
+.meta{color:var(--mute);font-size:13px}
+.bar{width:220px;height:10px;border:2px solid var(--ink);padding:1px;display:none}
+.bar i{display:block;height:100%;width:0;background:repeating-linear-gradient(90deg,var(--ink) 0 6px,transparent 6px 8px);animation:fill 1.4s steps(14) forwards}
+@keyframes fill{to{width:100%}}
+.go .bar{display:block}
+section{margin-top:72px}
+h2{font-family:Silk;font-size:14px;letter-spacing:.1em;margin-bottom:18px}
+h2::before{content:"> "}
+.tabs{display:none;grid-template-columns:repeat(4,1fr);margin-top:56px;border-bottom:2px solid var(--ink)}
+.tabbed .tabs{display:grid}
+.tab{position:relative;font-family:Silk;font-size:clamp(9px,2.6vw,13px);letter-spacing:.08em;color:var(--mute);background:#fff;border:2px solid var(--ink);border-bottom:0;margin-right:-2px;padding:12px 2px 10px;cursor:pointer}
+.tab:last-child{margin-right:0}
+.tab:hover{color:var(--ink)}
+.tab[aria-selected=true]{background:var(--ink);color:#fff}
+.tab[aria-selected=true]::after{content:"";position:absolute;left:50%;top:100%;margin:2px 0 0 -6px;width:12px;height:6px;background:linear-gradient(var(--ink),var(--ink)) center top/12px 3px no-repeat,linear-gradient(var(--ink),var(--ink)) center bottom/6px 3px no-repeat}
+.tab:focus-visible{outline:2px dashed currentColor;outline-offset:-7px}
+.tabbed .panes{display:grid}
+.pane{background:#fff}
+.tabbed .pane{grid-area:1/1;margin-top:0;padding-top:30px}
+.tabbed .pane[hidden]{display:block;visibility:hidden}
+.tabbed .pane[hidden] *{visibility:hidden!important}
+.tabbed .ph{display:none}
+.pane>*+*{margin-top:22px}
+.pane>h2+*{margin-top:0}
+.pane>*+h2{margin-top:30px}
+.fmts{display:grid;grid-template-columns:repeat(3,1fr);border:2px solid var(--line)}
+.fmts div{padding:18px 16px;border-right:2px solid var(--line);cursor:default;background:linear-gradient(var(--ink),var(--ink)) no-repeat left top/0 100%;transition:background-size .2s steps(4),color 0s .1s}
+.fmts div:last-child{border-right:0}
+.fmts b{font-family:Silk;font-size:22px;display:block;margin-bottom:6px}
+.fmts span{color:var(--mute);font-size:13px}
+.fmts div:hover{background-size:100% 100%;color:#fff}
+.fmts div:hover span{color:#ccc}
+ol{list-style:none;counter-reset:s}
+ol li{counter-increment:s;padding:10px 0;border-bottom:1px dashed #bbb;display:flex;gap:16px;transition:padding-left .15s steps(3)}
+ol li:hover{padding-left:10px}
+ol li:hover::before{color:var(--ink)}
+ol li::before{content:"0" counter(s);font-family:Silk;color:var(--mute)}
+.typing>span::after{content:"";display:inline-block;width:.55em;height:1.05em;margin-left:2px;vertical-align:-.2em;background:var(--ink);animation:blink .5s steps(1) infinite}
+@keyframes blink{50%{opacity:0}}
+.note{border:2px dashed var(--ink);padding:16px 18px}
+.note b{font-weight:400;background:var(--ink);color:#fff;padding:0 4px}
+footer{width:min(720px,92vw);padding:28px 0 36px;border-top:2px solid var(--ink);display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;font-size:13px;color:var(--mute);position:relative;z-index:1;background:#fff}
+footer a{color:var(--ink)}
+a:focus-visible{outline:2px dashed var(--ink);outline-offset:4px}
+@media (max-width:560px){.btn{font-size:14px;padding:16px 18px}.tab{letter-spacing:.02em}.fmts{grid-template-columns:1fr}.fmts div{border-right:0;border-bottom:2px solid var(--line)}.fmts div:last-child{border-bottom:0}}
+@media (prefers-reduced-motion:reduce){*{animation-duration:.01s!important;animation-delay:0s!important;transition:none!important}}
+</style>
+</head>
+<body>
+<main>
+  <h1 id="t" class="a">AXELOUDOWNLOADER</h1>
+  <p class="sub a">Colle un lien YouTube, Spotify ou d'un autre site. Récupère la vidéo ou le son, jusqu'en 4K.</p>
+
+  <div class="cta" id="cta">
+    <a class="btn a" id="dl" href="AxelouDownloader.exe" download>TÉLÉCHARGER POUR WINDOWS</a>
+    <div class="bar"><i></i></div>
+    <p class="meta a">v1.1 · Windows 10/11 · 5,7 Mo · gratuit</p>
+  </div>
+
+  <div class="tabs" role="tablist" aria-label="Infos sur l'app">
+    <button class="tab a" role="tab" id="tb-formats" aria-controls="formats" aria-selected="true">FORMATS</button>
+    <button class="tab a" role="tab" id="tb-upscale" aria-controls="upscale" aria-selected="false" tabindex="-1">UPSCALE</button>
+    <button class="tab a" role="tab" id="tb-extension" aria-controls="extension" aria-selected="false" tabindex="-1">EXTENSION</button>
+    <button class="tab a" role="tab" id="tb-aide" aria-controls="aide" aria-selected="false" tabindex="-1">AIDE</button>
+  </div>
+
+  <div class="panes">
+    <section class="pane" id="formats" role="tabpanel" aria-labelledby="tb-formats">
+      <h2 class="ph">FORMATS</h2>
+      <div class="fmts a">
+        <div><b>MP4</b><span>vidéo, meilleure qualité dispo</span></div>
+        <div><b>MP3</b><span>audio 320 kbps</span></div>
+        <div><b>WAV</b><span>audio sans perte, pour le montage</span></div>
+      </div>
+      <ol>
+        <li class="a"><span>Lance AxelouDownloader.exe, rien à installer.</span></li>
+        <li class="a"><span>Colle le lien de la vidéo et choisis le format.</span></li>
+        <li class="a"><span>Clique sur TÉLÉCHARGER. Le fichier arrive dans ton dossier Téléchargements.</span></li>
+      </ol>
+    </section>
+
+    <section class="pane" id="upscale" role="tabpanel" aria-labelledby="tb-upscale">
+      <h2 class="ph">UPSCALE IA</h2>
+      <div class="fmts a">
+        <div><b>OFF</b><span>la vidéo telle quelle</span></div>
+        <div><b>X2</b><span>deux fois plus nette</span></div>
+        <div><b>4K</b><span>monte la vidéo en 2160p</span></div>
+      </div>
+      <p class="txt a">Pour les vidéos en MP4. L'upscale tourne sur ta carte graphique avec Real-ESRGAN, sans rien envoyer en ligne. Si ton PC n'y arrive pas, tu peux coller une clé Replicate dans le menu : l'app passe alors par leur service en ligne (payant chez eux, quelques centimes par vidéo).</p>
+    </section>
+
+    <section class="pane" id="extension" role="tabpanel" aria-labelledby="tb-extension">
+      <h2 class="ph">BOUTON DANS LE NAVIGATEUR</h2>
+      <p class="txt a">Un bouton dans Chrome, Edge ou Brave envoie la page que tu regardes direct à l'app, sans copier le lien.</p>
+      <ol>
+        <li class="a"><span><a href="AxelouDownloader-extension.zip" download>Télécharge l'extension</a> et dézippe-la.</span></li>
+        <li class="a"><span>Ouvre chrome://extensions (ou edge://extensions) et active le mode développeur.</span></li>
+        <li class="a"><span>Clique sur « Charger l'extension non empaquetée » et choisis le dossier dézippé.</span></li>
+      </ol>
+    </section>
+
+    <section class="pane" id="aide" role="tabpanel" aria-labelledby="tb-aide">
+      <h2 class="a">ET SPOTIFY ?</h2>
+      <p class="txt a">Spotify protège ses fichiers, donc l'app lit le titre et l'artiste, trouve le même morceau sur YouTube, puis ajoute la pochette et les infos au fichier. Un titre à la fois : les albums et les playlists ne sont pas encore gérés.</p>
+      <h2 class="a">AU PREMIER LANCEMENT</h2>
+      <p class="note a">Windows peut afficher un écran bleu « Windows a protégé votre ordinateur », parce que le logiciel est récent et pas encore signé. Clique sur <b>Informations complémentaires</b> puis <b>Exécuter quand même</b>. Au premier téléchargement, l'app récupère aussi yt-dlp et ffmpeg toute seule (une seule fois).</p>
+    </section>
+  </div>
+</main>
+<footer class="a">
+  <span>Fait par Axelou · <a href="https://axelou.dev">axelou.dev</a></span>
+  <span>Polices Silkscreen et Departure Mono · <a href="OFL.txt">licence OFL</a></span>
+</footer>
+<script src="anim.js"></script>
+</body>
+</html>

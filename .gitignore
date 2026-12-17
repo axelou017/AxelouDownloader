@@ -1,0 +1,12 @@
+/target
+
+# wrangler files
+.wrangler
+.dev.vars*
+!.dev.vars.example
+.env*
+!.env.example
+
+# fichiers construits (publiés dans les Releases GitHub)
+*.exe
+site/AxelouDownloader-extension.zip

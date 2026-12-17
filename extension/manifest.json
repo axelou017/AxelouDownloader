@@ -1,0 +1,32 @@
+{
+  "manifest_version": 3,
+  "name": "AxelouDownloader",
+  "version": "1.1.0",
+  "description": "Un clic sur une vidéo et AxelouDownloader la télécharge en MP4, MP3 ou WAV. Sans copier-coller.",
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "action": {
+    "default_title": "Télécharger avec AxelouDownloader",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png"
+    }
+  },
+  "background": {
+    "service_worker": "bg.js",
+    "type": "module"
+  },
+  "permissions": ["activeTab", "contextMenus"],
+  "host_permissions": ["http://127.0.0.1:47217/*"],
+  "commands": {
+    "_execute_action": {
+      "suggested_key": { "default": "Alt+Shift+D" },
+      "description": "Ouvrir AxelouDownloader"
+    }
+  }
+}
