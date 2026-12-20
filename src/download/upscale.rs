@@ -10,7 +10,10 @@ use super::*;
 const RESR_URL: &str =
     "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesrgan-ncnn-vulkan-20220424-windows.zip";
 const RESR_EXE: &str = "realesrgan-ncnn-vulkan.exe";
-/// Modèle fait pour la vidéo : environ dix fois plus rapide que x4plus.
+const CUGAN_URL: &str =
+    "https://github.com/nihui/realcugan-ncnn-vulkan/releases/download/20220728/realcugan-ncnn-vulkan-20220728-windows.zip";
+const CUGAN_EXE: &str = "realcugan-ncnn-vulkan.exe";
+/// Modèle Replicate (en ligne).
 const MODEL: &str = "realesr-animevideov3";
 /// Images par paquet.
 const CHUNK: usize = 24;
@@ -23,6 +26,75 @@ pub enum Upscale {
     Off,
     X2,
     K4,
+}
+
+/// Modèle IA utilisé pour l'upscale sur le PC.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LocalModel {
+    Video,
+    Real,
+    Anime,
+    Cugan,
+}
+
+impl LocalModel {
+    pub const ALL: [LocalModel; 4] = [LocalModel::Video, LocalModel::Real, LocalModel::Anime, LocalModel::Cugan];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            LocalModel::Video => "RAPIDE VIDÉO",
+            LocalModel::Real => "RÉALISTE",
+            LocalModel::Anime => "ANIME",
+            LocalModel::Cugan => "REAL-CUGAN",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            LocalModel::Video => "video",
+            LocalModel::Real => "real",
+            LocalModel::Anime => "anime",
+            LocalModel::Cugan => "cugan",
+        }
+    }
+
+    pub fn from_key(k: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|m| m.key() == k)
+    }
+
+    /// Nom du modèle Real-ESRGAN (aucun pour Real-CUGAN).
+    fn resr_name(self) -> Option<&'static str> {
+        match self {
+            LocalModel::Video => Some("realesr-animevideov3"),
+            LocalModel::Real => Some("realesrgan-x4plus"),
+            LocalModel::Anime => Some("realesrgan-x4plus-anime"),
+            LocalModel::Cugan => None,
+        }
+    }
+
+    /// Les modèles x4plus ne savent faire que x4 ; l'encodeur ramène ensuite à la bonne taille.
+    fn factor(self, wanted: u32) -> u32 {
+        match self {
+            LocalModel::Real | LocalModel::Anime => 4,
+            _ => wanted,
+        }
+    }
+
+    /// Taille de tuile : les modèles x4plus plantent la mémoire du GPU en mode auto.
+    fn tile(self) -> &'static str {
+        match self {
+            LocalModel::Real | LocalModel::Anime => "200",
+            _ => "0",
+        }
+    }
+
+    fn args(self, factor: u32) -> Vec<String> {
+        let f = factor.to_string();
+        match self.resr_name() {
+            Some(m) => vec!["-n".into(), m.into(), "-s".into(), f],
+            None => vec!["-n".into(), "0".into(), "-s".into(), f, "-m".into(), "models-se".into()],
+        }
+    }
 }
 
 impl Upscale {
@@ -91,7 +163,7 @@ pub(super) fn upscale(file: &Path, ffmpeg: &Path, opts: &Opts, h: &Handle, i: us
         }
         return Ok(());
     };
-    let local = local_upscale(file, ffmpeg, &p, factor, target, h, i, n);
+    let local = local_upscale(file, ffmpeg, &p, opts.model, factor, target, h, i, n);
     let err = match local {
         Ok(()) => return Ok(()),
         Err(e) if e == "__CANCEL__" => return Err(e),
@@ -125,23 +197,35 @@ fn resr_dir() -> PathBuf {
     bin_dir().join("realesrgan")
 }
 
-fn ensure_realesrgan(h: &Handle) -> Result<PathBuf, String> {
-    let exe = resr_dir().join(RESR_EXE);
-    let model_ok = resr_dir().join("models").join(format!("{MODEL}-x4.bin")).is_file();
-    if exe.is_file() && model_ok {
+fn cugan_dir() -> PathBuf {
+    bin_dir().join("realcugan")
+}
+
+/// Installe le moteur du modèle choisi s'il manque, et renvoie son exe.
+fn ensure_engine(model: LocalModel, h: &Handle) -> Result<PathBuf, String> {
+    let (url, dir, exe_name, models, check, tag) = match model.resr_name() {
+        Some(m) => {
+            let check = if model == LocalModel::Video { format!("{m}-x4.bin") } else { format!("{m}.bin") };
+            (RESR_URL, resr_dir(), RESR_EXE, "models", check, "realesrgan")
+        }
+        None => (CUGAN_URL, cugan_dir(), CUGAN_EXE, "models-se", "up2x-no-denoise.bin".to_string(), "realcugan"),
+    };
+    let exe = dir.join(exe_name);
+    if exe.is_file() && dir.join(models).join(&check).is_file() {
         return Ok(exe);
     }
     std::fs::create_dir_all(bin_dir()).map_err(|e| e.to_string())?;
-    let zip_path = bin_dir().join("realesrgan.zip");
-    http_download(RESR_URL, &zip_path, h, "INSTALLATION UPSCALER IA")?;
+    let zip_path = bin_dir().join(format!("{tag}.zip"));
+    http_download(url, &zip_path, h, &format!("INSTALLATION MODÈLE {}", model.name()))?;
     set(h, |s| {
-        s.label = "EXTRACTION UPSCALER IA".into();
+        s.label = "EXTRACTION MODÈLE IA".into();
         s.busy_bar = true;
         s.info.clear();
     });
-    let work = bin_dir().join("realesrgan_new");
+    let work = bin_dir().join(format!("{tag}_new"));
     let _ = std::fs::remove_dir_all(&work);
-    std::fs::create_dir_all(work.join("models")).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(work.join(models)).map_err(|e| e.to_string())?;
+    let marker = format!("{models}/");
     {
         let f = std::fs::File::open(&zip_path).map_err(|e| e.to_string())?;
         let mut archive = zip::ZipArchive::new(f).map_err(|e| e.to_string())?;
@@ -152,10 +236,10 @@ fn ensure_realesrgan(h: &Handle) -> Result<PathBuf, String> {
             }
             let name = entry.name().map(|n| n.replace('\\', "/")).unwrap_or_default();
             let base = name.rsplit('/').next().unwrap_or("").to_string();
-            let in_models = name.contains("models/");
-            let out = if in_models && base.starts_with(MODEL) {
-                work.join("models").join(&base)
-            } else if !in_models && (base == RESR_EXE || base.to_ascii_lowercase().ends_with(".dll")) {
+            let in_models = name.contains(&marker);
+            let out = if in_models {
+                work.join(models).join(&base)
+            } else if !name.contains("models") && (base == exe_name || base.to_ascii_lowercase().ends_with(".dll")) {
                 work.join(&base)
             } else {
                 continue;
@@ -165,16 +249,15 @@ fn ensure_realesrgan(h: &Handle) -> Result<PathBuf, String> {
         }
     }
     let _ = std::fs::remove_file(&zip_path);
-    if !work.join(RESR_EXE).is_file() {
+    if !work.join(exe_name).is_file() || !work.join(models).join(&check).is_file() {
         let _ = std::fs::remove_dir_all(&work);
         return Err("UPSCALER INTROUVABLE DANS L'ARCHIVE".into());
     }
-    let _ = std::fs::remove_dir_all(resr_dir());
-    std::fs::rename(&work, resr_dir()).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::rename(&work, &dir).map_err(|e| e.to_string())?;
     Ok(exe)
 }
 
-/// Petite image BMP pour tester la carte graphique.
 fn tiny_bmp(w: u32, hgt: u32) -> Vec<u8> {
     let row = (w * 3).div_ceil(4) * 4;
     let data = row * hgt;
@@ -219,7 +302,7 @@ fn gpu_score(name: &str) -> u32 {
 
 /// Lance Real-ESRGAN une fois sur une petite image, lit la liste des cartes
 /// graphiques qu'il affiche et garde la plus puissante.
-fn pick_gpu(exe: &Path) -> Result<u32, String> {
+fn pick_gpu(exe: &Path, test_args: &[String]) -> Result<u32, String> {
     static CACHE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     if let Some(g) = CACHE.get() {
         return Ok(*g);
@@ -234,7 +317,7 @@ fn pick_gpu(exe: &Path) -> Result<u32, String> {
     if let Some(d) = exe.parent() {
         cmd.current_dir(d);
     }
-    cmd.arg("-i").arg(&input).arg("-o").arg(&output).args(["-n", MODEL, "-s", "2"]);
+    cmd.arg("-i").arg(&input).arg("-o").arg(&output).args(test_args);
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
     hidden(&mut cmd);
     let out = cmd.output().map_err(|e| format!("UPSCALER IA BLOQUÉ ({e})"))?;
@@ -256,7 +339,8 @@ fn pick_gpu(exe: &Path) -> Result<u32, String> {
         return Err("CARTE GRAPHIQUE NON COMPATIBLE (VULKAN)".into());
     };
     if !ok {
-        return Err("LA CARTE GRAPHIQUE A REFUSÉ L'UPSCALE".into());
+        let why = text.lines().filter(|l| !l.trim_start().starts_with('[') && !l.contains('%')).last().unwrap_or("").trim().to_string();
+        return Err(format!("LA CARTE GRAPHIQUE A REFUSÉ L'UPSCALE {why}").trim().to_string());
     }
     let _ = CACHE.set(id);
     Ok(id)
@@ -280,19 +364,21 @@ fn local_upscale(
     file: &Path,
     ffmpeg: &Path,
     p: &Probe,
+    model: LocalModel,
     factor: u32,
     target: u32,
     h: &Handle,
     i: usize,
     n: usize,
 ) -> Result<(), String> {
-    let exe = ensure_realesrgan(h)?;
+    let factor = model.factor(factor);
+    let exe = ensure_engine(model, h)?;
     set(h, |s| {
         s.label = "PRÉPARATION UPSCALE IA".into();
         s.busy_bar = true;
         s.info.clear();
     });
-    let gpu = pick_gpu(&exe)?;
+    let gpu = pick_gpu(&exe, &model.args(factor))?;
     let fps = parse_rate(&p.fps).map(|_| p.fps.clone()).unwrap_or_else(|| "30".into());
     let fps_f = parse_rate(&fps).unwrap_or(30.0);
     let total = ((p.duration * fps_f).round() as u64).max(1);
@@ -383,7 +469,7 @@ fn local_upscale(
                 c.current_dir(d);
             }
             c.arg("-i").arg(&din).arg("-o").arg(&dout);
-            c.args(["-n", MODEL, "-s", &factor.to_string(), "-f", "png", "-g", &gpu.to_string(), "-t", "0"]);
+            c.args(model.args(factor)).args(["-f", "png", "-g", &gpu.to_string(), "-t", model.tile()]);
             c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
             hidden(&mut c);
             let mut child = c.spawn().map_err(|e| format!("UPSCALER IA BLOQUÉ ({e})"))?;

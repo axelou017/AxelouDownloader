@@ -5,7 +5,7 @@ mod link;
 mod settings;
 mod update;
 
-use download::{Fmt, Handle, Opts, Quality, Shared, Upscale};
+use download::{Fmt, Handle, LocalModel, Opts, Quality, Shared, Upscale};
 use eframe::egui::{
     self, Align2, Color32, CursorIcon, FontData, FontDefinitions, FontFamily, FontId, Id, Key,
     Pos2, Rect, Sense, Stroke, StrokeKind, Vec2,
@@ -50,7 +50,8 @@ fn main() -> eframe::Result<()> {
         let api_key = std::env::var("AXD_TEST_API").ok().filter(|k| !k.is_empty());
         let name_tpl = std::env::var("AXD_TEST_NAME").unwrap_or_else(|_| download::DEFAULT_NAME.into());
         let target_mb = std::env::var("AXD_TEST_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-        let opts = Opts { quality, playlist, upscale, api_key, name_tpl, target_mb };
+        let model = std::env::var("AXD_TEST_MODEL").ok().and_then(|k| LocalModel::from_key(&k)).unwrap_or(LocalModel::Video);
+        let opts = Opts { quality, playlist, upscale, model, api_key, name_tpl, target_mb };
         download::start(u.to_string_lossy().into(), fmt, opts, PathBuf::from(&out), h.clone());
         loop {
             std::thread::sleep(std::time::Duration::from_millis(200));
@@ -171,6 +172,7 @@ struct App {
     quality: Quality,
     playlist: bool,
     upscale: Upscale,
+    model: LocalModel,
     api_key: Option<String>,
     /// Message bref sous la ligne de clé API (ex. « PRESSE-PAPIERS VIDE »).
     key_msg: Option<(f64, &'static str)>,
@@ -256,6 +258,7 @@ impl App {
             quality: cfg.quality,
             playlist: cfg.playlist,
             upscale: cfg.upscale,
+            model: cfg.model,
             api_key: cfg.api_key,
             key_msg: None,
             out_dir: cfg.dir,
@@ -294,6 +297,7 @@ impl App {
             quality: self.quality,
             playlist: self.playlist,
             upscale: self.upscale,
+            model: self.model,
             api_key: self.api_key.clone(),
             name_tpl: if self.name_tpl.trim().is_empty() { download::DEFAULT_NAME.into() } else { self.name_tpl.clone() },
             target_mb: self.target_mb,
@@ -308,6 +312,7 @@ impl App {
             quality: self.quality,
             playlist: self.playlist,
             upscale: self.upscale,
+            model: self.model,
             api_key: self.api_key.clone(),
             name_tpl: self.name_tpl.clone(),
             target_mb: self.target_mb,
@@ -1177,6 +1182,7 @@ struct Config {
     quality: Quality,
     playlist: bool,
     upscale: Upscale,
+    model: LocalModel,
     api_key: Option<String>,
     name_tpl: String,
     target_mb: u32,
@@ -1195,6 +1201,7 @@ fn load_config() -> Config {
         quality: Quality::Q1080,
         playlist: false,
         upscale: Upscale::Off,
+        model: LocalModel::Video,
         api_key: None,
         name_tpl: download::DEFAULT_NAME.into(),
         target_mb: 0,
@@ -1215,6 +1222,8 @@ fn load_config() -> Config {
                 c.playlist = v == "1";
             } else if let Some(v) = line.strip_prefix("up=") {
                 c.upscale = Upscale::from_key(v).unwrap_or(c.upscale);
+            } else if let Some(v) = line.strip_prefix("model=") {
+                c.model = LocalModel::from_key(v.trim()).unwrap_or(c.model);
             } else if let Some(v) = line.strip_prefix("api=") {
                 let v = v.trim();
                 if !v.is_empty() {
@@ -1239,12 +1248,13 @@ fn save_config(c: &Config) {
     let _ = std::fs::write(
         config_path(),
         format!(
-            "dir={}\nfmt={}\nq={}\npl={}\nup={}\napi={}\nname={}\ntarget={}\nupd={}\n",
+            "dir={}\nfmt={}\nq={}\npl={}\nup={}\nmodel={}\napi={}\nname={}\ntarget={}\nupd={}\n",
             c.dir.display(),
             c.fmt.key(),
             c.quality.key(),
             if c.playlist { 1 } else { 0 },
             c.upscale.key(),
+            c.model.key(),
             c.api_key.as_deref().unwrap_or(""),
             c.name_tpl,
             c.target_mb,

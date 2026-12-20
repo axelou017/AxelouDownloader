@@ -11,7 +11,7 @@ Prends `AxelouDownloader.exe` dans la dernière [Release](https://github.com/axe
 ## Fonctions
 
 - YouTube, Spotify et la plupart des sites vidéo
-- Qualité de 360p à 4K, upscale IA en local, ou en ligne avec une clé Replicate ou Magic Hour
+- Qualité de 360p à 4K, upscale IA en local avec 4 modèles au choix (rapide vidéo, réaliste, anime, Real-CUGAN), ou en ligne avec une clé Replicate ou Magic Hour
 - Poids maximum : le fichier est compressé pour tenir dans la taille choisie
 - Nom des fichiers avec variables : `{titre}`, `{chaine}`, `{date}`, `{qualite}`, `{format}`, `{id}`
 - Extension navigateur : un clic envoie la page ouverte à l'app

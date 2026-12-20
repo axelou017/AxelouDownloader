@@ -265,6 +265,17 @@ impl App {
                 }
 
                 y = bottom + 18.0;
+                header(ui, rx, y, "MODÈLE IA LOCAL");
+                y += 18.0;
+                let items: Vec<(String, bool)> =
+                    LocalModel::ALL.iter().map(|m| (m.name().to_string(), *m == self.model)).collect();
+                let (hit, bottom) = chip_row(ui, rx, y, rmax, "set_model", &items, !running);
+                if let Some(i) = hit {
+                    self.model = LocalModel::ALL[i];
+                    self.save();
+                }
+
+                y = bottom + 18.0;
                 header(ui, rx, y, "CLÉ API UPSCALE (REPLICATE OU MAGIC HOUR)");
                 y += 26.0;
                 let key_txt = match &self.api_key {

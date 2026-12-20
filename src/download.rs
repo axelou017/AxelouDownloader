@@ -100,6 +100,7 @@ pub struct Opts {
     pub quality: Quality,
     pub playlist: bool,
     pub upscale: Upscale,
+    pub model: LocalModel,
     pub api_key: Option<String>,
     /// Modèle du nom des fichiers, avec des variables comme {titre}.
     pub name_tpl: String,
@@ -212,7 +213,7 @@ pub fn name_preview(tpl: &str, fmt: Fmt) -> String {
 }
 
 mod upscale;
-pub use upscale::Upscale;
+pub use upscale::{LocalModel, Upscale};
 
 /// Ce que le thread de travail partage avec l'interface.
 #[derive(Default, Clone)]
