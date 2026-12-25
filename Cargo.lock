@@ -127,7 +127,7 @@ dependencies = [
 
 [[package]]
 name = "axelou_downloader"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "arboard",
  "eframe",

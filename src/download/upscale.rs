@@ -126,9 +126,8 @@ fn note(h: &Handle, msg: &str) {
     set(h, |s| s.note = msg);
 }
 
-fn cancelled(h: &Handle) -> bool {
-    h.lock().map(|s| s.cancel).unwrap_or(false)
-}
+/// Un seul upscale local à la fois : il prend toute la carte graphique.
+static GPU: Mutex<()> = Mutex::new(());
 
 /// Facteur Real-ESRGAN et hauteur visée (côté court de l'image).
 fn plan(mode: Upscale, w: u32, hgt: u32) -> Option<(u32, u32)> {
@@ -163,32 +162,54 @@ pub(super) fn upscale(file: &Path, ffmpeg: &Path, opts: &Opts, h: &Handle, i: us
         }
         return Ok(());
     };
-    let local = local_upscale(file, ffmpeg, &p, opts.model, factor, target, h, i, n);
-    let err = match local {
-        Ok(()) => return Ok(()),
-        Err(e) if e == "__CANCEL__" => return Err(e),
-        Err(e) => e,
-    };
-    let Some(key) = opts.api_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) else {
-        note(h, &format!("UPSCALE IMPOSSIBLE : {err}"));
-        return Ok(());
-    };
-    let res = if key.starts_with("mhk_") {
-        mh_upscale(file, ffmpeg, &p, target, key, h, i, n)
-    } else {
-        api_upscale(file, ffmpeg, &p, target, key, h, i, n)
-    };
-    match res {
-        Ok(()) => {
-            note(h, "UPSCALE FAIT EN LIGNE");
-            Ok(())
-        }
-        Err(e) if e == "__CANCEL__" => Err(e),
-        Err(e) => {
+    match enlarge(file, file, ffmpeg, &p, opts, factor, target, h, i, n) {
+        Err(e) if e != "__CANCEL__" => {
             note(h, &format!("UPSCALE IMPOSSIBLE : {e}"));
             Ok(())
         }
+        r => r,
     }
+}
+
+/// Upscale d'une vidéo du PC vers `dest`. Ici un échec est une vraie erreur.
+pub(super) fn import(file: &Path, dest: &Path, ffmpeg: &Path, opts: &Opts, h: &Handle) -> Result<(), String> {
+    let p = probe(ffmpeg, file).filter(|p| p.width > 0).ok_or("VIDÉO ILLISIBLE")?;
+    let (factor, target) = plan(opts.upscale, p.width, p.height).ok_or("DÉJÀ EN 4K, PAS D'UPSCALE")?;
+    enlarge(file, dest, ffmpeg, &p, opts, factor, target, h, 0, 1)
+}
+
+/// Sur le PC d'abord, puis en ligne si ça échoue et qu'une clé est enregistrée.
+#[allow(clippy::too_many_arguments)]
+fn enlarge(
+    file: &Path,
+    dest: &Path,
+    ffmpeg: &Path,
+    p: &Probe,
+    opts: &Opts,
+    factor: u32,
+    target: u32,
+    h: &Handle,
+    i: usize,
+    n: usize,
+) -> Result<(), String> {
+    let local = {
+        let _g = turn(&GPU, h, "ATTENTE DE LA CARTE GRAPHIQUE")?;
+        local_upscale(file, dest, ffmpeg, p, opts.model, factor, target, h, i, n)
+    };
+    let err = match local {
+        Err(e) if e != "__CANCEL__" => e,
+        r => return r,
+    };
+    let Some(key) = opts.api_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) else {
+        return Err(err);
+    };
+    if key.starts_with("mhk_") {
+        mh_upscale(file, dest, ffmpeg, p, target, key, h, i, n)?;
+    } else {
+        api_upscale(file, dest, ffmpeg, p, target, key, h, i, n)?;
+    }
+    note(h, "UPSCALE FAIT EN LIGNE");
+    Ok(())
 }
 
 // ----- Real-ESRGAN en local -----
@@ -203,6 +224,7 @@ fn cugan_dir() -> PathBuf {
 
 /// Installe le moteur du modèle choisi s'il manque, et renvoie son exe.
 fn ensure_engine(model: LocalModel, h: &Handle) -> Result<PathBuf, String> {
+    let _g = turn(&SETUP, h, "ATTENTE DE L'INSTALLATION")?;
     let (url, dir, exe_name, models, check, tag) = match model.resr_name() {
         Some(m) => {
             let check = if model == LocalModel::Video { format!("{m}-x4.bin") } else { format!("{m}.bin") };
@@ -362,6 +384,7 @@ fn read_head(rd: &mut impl Read, head: &mut [u8; 6]) -> Result<bool, String> {
 #[allow(clippy::too_many_arguments)]
 fn local_upscale(
     file: &Path,
+    dest: &Path,
     ffmpeg: &Path,
     p: &Probe,
     model: LocalModel,
@@ -386,7 +409,7 @@ fn local_upscale(
     let work = tmp_dir().join("upscale");
     let din = work.join("in");
     let dout = work.join("out");
-    let tmp = file.with_extension("axdup.mp4");
+    let tmp = dest.with_extension("axdup.mp4");
 
     let mut dec = Command::new(ffmpeg);
     dec.args(["-hide_banner", "-v", "error", "-nostdin", "-i"]).arg(file);
@@ -395,11 +418,8 @@ fn local_upscale(
     hidden(&mut dec);
     let mut dec = dec.spawn().map_err(|e| format!("Impossible de lancer ffmpeg ({e})"))?;
 
-    let scale = if p.width >= p.height {
-        format!("scale=-2:{target}:flags=lanczos")
-    } else {
-        format!("scale={target}:-2:flags=lanczos")
-    };
+    // calculé par ffmpeg sur l'image reçue : une vidéo de téléphone est annoncée couchée mais décodée debout
+    let scale = format!("scale=w='if(gte(iw,ih),-2,{target})':h='if(gte(iw,ih),{target},-2)':flags=lanczos");
     let mut enc = Command::new(ffmpeg);
     enc.args(["-hide_banner", "-v", "error", "-y", "-f", "image2pipe", "-framerate", &fps, "-c:v", "png", "-i", "-", "-i"])
         .arg(file);
@@ -473,7 +493,7 @@ fn local_upscale(
             c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
             hidden(&mut c);
             let mut child = c.spawn().map_err(|e| format!("UPSCALER IA BLOQUÉ ({e})"))?;
-            set(h, |s| s.pid = Some(child.id()));
+            track(h, child.id());
             let status = child.wait().map_err(|e| e.to_string())?;
             set(h, |s| s.pid = None);
             if cancelled(h) {
@@ -535,7 +555,7 @@ fn local_upscale(
 
     let _ = std::fs::remove_dir_all(&work);
     match res {
-        Ok(()) => std::fs::rename(&tmp, file).map_err(|e| e.to_string()),
+        Ok(()) => std::fs::rename(&tmp, dest).map_err(|e| e.to_string()),
         Err(e) => {
             let _ = dec.kill();
             let _ = enc.kill();
@@ -616,6 +636,7 @@ fn sleep_or_cancel(h: &Handle, secs: u64) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn api_upscale(
     file: &Path,
+    dest: &Path,
     ffmpeg: &Path,
     p: &Probe,
     target: u32,
@@ -732,13 +753,14 @@ fn api_upscale(
         std::io::copy(&mut rd, &mut f).map_err(|e| format!("RÉCUPÉRATION COUPÉE ({e})"))?;
     }
 
-    finish_api(&up, file, ffmpeg, p, h, i, n)
+    finish_api(&up, file, dest, ffmpeg, p, h, i, n)
 }
 
 /// Remet le son d'origine sur la vidéo agrandie reçue de l'API puis remplace le fichier.
-fn finish_api(up: &Path, file: &Path, ffmpeg: &Path, p: &Probe, h: &Handle, i: usize, n: usize) -> Result<(), String> {
+#[allow(clippy::too_many_arguments)]
+fn finish_api(up: &Path, file: &Path, dest: &Path, ffmpeg: &Path, p: &Probe, h: &Handle, i: usize, n: usize) -> Result<(), String> {
     let up = up.to_path_buf();
-    let tmp = file.with_extension("axdup.mp4");
+    let tmp = dest.with_extension("axdup.mp4");
     let mut cmd = Command::new(ffmpeg);
     cmd.args(["-hide_banner", "-v", "error", "-y", "-i"]).arg(&up).arg("-i").arg(file);
     cmd.args(["-map", "0:v:0", "-map", "1:a?", "-map_metadata", "1", "-c:v", "copy"]);
@@ -757,9 +779,9 @@ fn finish_api(up: &Path, file: &Path, ffmpeg: &Path, p: &Probe, h: &Handle, i: u
         let _ = std::fs::remove_file(&tmp);
         return Err("ASSEMBLAGE DU RÉSULTAT RATÉ".into());
     }
-    std::fs::rename(&tmp, file).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, dest).map_err(|e| e.to_string())?;
     // le résultat peut arriver dans un format mal lu : même contrôle qu'au téléchargement
-    fix_video(file, ffmpeg, h, i, n)
+    fix_video(dest, ffmpeg, h, i, n)
 }
 
 // ----- API Magic Hour -----
@@ -777,6 +799,7 @@ fn mh_err(e: ureq::Error) -> String {
 #[allow(clippy::too_many_arguments)]
 fn mh_upscale(
     file: &Path,
+    dest: &Path,
     ffmpeg: &Path,
     p: &Probe,
     target: u32,
@@ -882,7 +905,7 @@ fn mh_upscale(
         let mut f = std::fs::File::create(&up).map_err(|e| e.to_string())?;
         std::io::copy(&mut rd, &mut f).map_err(|e| format!("RÉCUPÉRATION COUPÉE ({e})"))?;
     }
-    finish_api(&up, file, ffmpeg, p, h, i, n)
+    finish_api(&up, file, dest, ffmpeg, p, h, i, n)
 }
 
 fn clip_str(s: &str, max: usize) -> String {

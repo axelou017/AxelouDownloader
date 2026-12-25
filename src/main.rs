@@ -1,6 +1,7 @@
 ﻿#![windows_subsystem = "windows"]
 
 mod download;
+mod jobs;
 mod link;
 mod settings;
 mod update;
@@ -10,6 +11,7 @@ use eframe::egui::{
     self, Align2, Color32, CursorIcon, FontData, FontDefinitions, FontFamily, FontId, Id, Key,
     Pos2, Rect, Sense, Stroke, StrokeKind, Vec2,
 };
+use jobs::{Job, Tab};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -157,15 +159,6 @@ struct Particle {
     size: f32,
 }
 
-#[derive(PartialEq)]
-enum Phase {
-    Idle,
-    Running,
-    Done { t: f64, file: Option<PathBuf>, size: Option<String> },
-    Error { t: f64, msg: String },
-    Cancelled { t: f64 },
-}
-
 struct App {
     url: String,
     fmt: Fmt,
@@ -179,16 +172,19 @@ struct App {
     out_dir: PathBuf,
     menu_open: bool,
     menu_t: f64,
-    phase: Phase,
+    tab: Tab,
+    jobs: Vec<Job>,
+    next_id: u64,
+    /// Un ajout vient d'avoir lieu : la liste descend dessus.
+    scroll_end: bool,
+    /// Téléchargements en même temps (0 = sans limite).
+    max_par: u32,
+    /// Taille voulue dans l'onglet UPSCALER.
+    up_level: Upscale,
     shake_t: f64,
-    shared: Handle,
-    shown_pct: f32,
-    burst_done: bool,
     particles: Vec<Particle>,
     /// Liens reçus du navigateur, pas encore traités.
     inbox: link::Inbox,
-    /// Liens en attente pendant qu'un téléchargement tourne.
-    queue: std::collections::VecDeque<link::Incoming>,
     settings_open: bool,
     settings_t: f64,
     /// Modèle du nom des fichiers.
@@ -242,6 +238,8 @@ impl App {
         let cfg = load_config();
         let inbox: link::Inbox = Arc::new(Mutex::new(incoming.into_iter().collect()));
         if let Some(l) = listener {
+            // seule instance ouverte : rien d'autre n'utilise le dossier temporaire
+            download::clean_tmp();
             link::serve(l, inbox.clone(), cc.egui_ctx.clone());
         }
         update::cleanup_old();
@@ -250,9 +248,8 @@ impl App {
             update::check(upd.clone(), cc.egui_ctx.clone());
         }
         let target_txt = if target_is_chip(cfg.target_mb) { String::new() } else { cfg.target_mb.to_string() };
-        Self {
+        let mut app = Self {
             inbox,
-            queue: Default::default(),
             url: String::new(),
             fmt: cfg.fmt,
             quality: cfg.quality,
@@ -264,11 +261,13 @@ impl App {
             out_dir: cfg.dir,
             menu_open: false,
             menu_t: 0.0,
-            phase: Phase::Idle,
+            tab: Tab::Download,
+            jobs: Vec::new(),
+            next_id: 0,
+            scroll_end: false,
+            max_par: cfg.max_par,
+            up_level: cfg.up_level,
             shake_t: -10.0,
-            shared: Arc::new(Mutex::new(Shared::default())),
-            shown_pct: 0.0,
-            burst_done: false,
             particles: Vec::new(),
             settings_open: std::env::var_os("AXD_SHOW_SETTINGS").is_some(),
             settings_t: 0.0,
@@ -279,30 +278,13 @@ impl App {
             upd,
             upd_banner: true,
             relaunched: false,
-        }
-    }
-
-    fn start_download(&mut self, now: f64) {
-        let url = self.url.trim().to_string();
-        if url.is_empty() {
-            self.shake_t = now;
-            return;
-        }
-        self.shared = Arc::new(Mutex::new(Shared::default()));
-        self.shown_pct = 0.0;
-        self.burst_done = false;
-        self.particles.clear();
-        self.phase = Phase::Running;
-        let opts = Opts {
-            quality: self.quality,
-            playlist: self.playlist,
-            upscale: self.upscale,
-            model: self.model,
-            api_key: self.api_key.clone(),
-            name_tpl: if self.name_tpl.trim().is_empty() { download::DEFAULT_NAME.into() } else { self.name_tpl.clone() },
-            target_mb: self.target_mb,
         };
-        download::start(url, self.fmt, opts, self.out_dir.clone(), self.shared.clone());
+        // Mode test caché : AXD_TEST_FILE importe des vidéos (séparées par « | ») dans l'onglet UPSCALER.
+        if let Ok(f) = std::env::var("AXD_TEST_FILE") {
+            app.tab = Tab::Upscale;
+            app.add_files(f.split('|').map(PathBuf::from).collect(), 0.0);
+        }
+        app
     }
 
     fn save(&self) {
@@ -317,6 +299,8 @@ impl App {
             name_tpl: self.name_tpl.clone(),
             target_mb: self.target_mb,
             auto_update: self.auto_update,
+            max_par: self.max_par,
+            up_level: self.up_level,
         });
     }
 
@@ -332,62 +316,32 @@ impl App {
         }
     }
 
-    fn cancel(&mut self) {
-        if let Ok(mut s) = self.shared.lock() {
-            s.cancel = true;
-            if let Some(pid) = s.pid {
-                std::thread::spawn(move || download::kill_tree(pid));
-            }
-        }
-    }
-
-    /// Traite les liens arrivés du navigateur : premier plan, puis téléchargement
-    /// tout de suite, ou à la suite si un autre est en cours.
-    fn take_links(&mut self, ctx: &egui::Context, now: f64) {
+    /// Ajoute à la liste les liens arrivés du navigateur et passe au premier plan.
+    fn take_links(&mut self, ctx: &egui::Context) {
         let got: Vec<link::Incoming> = self.inbox.lock().map(|mut v| v.drain(..).collect()).unwrap_or_default();
-        if !got.is_empty() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        }
-        self.queue.extend(got.into_iter().filter(|i| !i.url.is_empty()));
-        if self.phase == Phase::Running {
+        if got.is_empty() {
             return;
         }
-        if let Some(inc) = self.queue.pop_front() {
-            if let Some(f) = inc.fmt.as_deref().and_then(Fmt::from_key) {
-                self.fmt = f;
-            }
-            self.url = inc.url;
-            self.menu_open = false;
-            self.start_download(now);
-        }
-    }
-
-    fn poll(&mut self, now: f64) {
-        if self.phase != Phase::Running {
-            return;
-        }
-        let result = self.shared.lock().ok().and_then(|mut s| s.result.take());
-        match result {
-            Some(Ok(file)) => {
-                let size = file
-                    .as_ref()
-                    .and_then(|f| f.metadata().ok())
-                    .filter(|m| m.is_file())
-                    .map(|m| download::fmt_size(m.len() as f64));
-                self.phase = Phase::Done { t: now, file, size }
-            }
-            Some(Err(e)) if e == "__CANCEL__" => self.phase = Phase::Cancelled { t: now },
-            Some(Err(e)) => {
-                self.phase = Phase::Error { t: now, msg: e };
-                self.shake_t = now;
-            }
-            None => {}
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        for inc in got.into_iter().filter(|i| !i.url.is_empty()) {
+            let fmt = inc.fmt.as_deref().and_then(Fmt::from_key).unwrap_or(self.fmt);
+            self.add_url(inc.url, fmt);
+            self.tab = Tab::Download;
         }
     }
 }
 
 impl eframe::App for App {
+    /// Appelé même fenêtre réduite : la file continue d'avancer.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.take_links(ctx);
+        self.run_jobs(ctx.input(|i| i.time));
+        if self.busy() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(300));
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(WHITE))
@@ -400,10 +354,12 @@ impl App {
         let ctx = ui.ctx().clone();
         let now = ctx.input(|i| i.time);
         let dt = ctx.input(|i| i.stable_dt).min(0.05);
-        self.poll(now);
-        self.take_links(&ctx, now);
-        if !self.queue.is_empty() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(300));
+        let dropped: Vec<PathBuf> =
+            ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
+        if !dropped.is_empty() {
+            self.tab = Tab::Upscale;
+            self.menu_open = false;
+            self.add_files(dropped, now);
         }
 
         let screen = ui.max_rect();
@@ -411,7 +367,6 @@ impl App {
         let w = screen.width();
         let cx = screen.center().x;
         let mut animating = false;
-        let running = self.phase == Phase::Running;
 
         // ---------- TITRE : frappe lettre par lettre ----------
         let n = TITLE.chars().count() as f32;
@@ -433,7 +388,10 @@ impl App {
         let gap = (size * gap_ratio).round();
         let widths: Vec<f32> = TITLE.chars().map(|c| glyph_w(c, size).round()).collect();
         let total_w: f32 = widths.iter().sum::<f32>() + gap * (n - 1.0);
-        let title_y = (screen.top() + screen.height() * 0.30).round();
+        // le titre remonte pour laisser la place à la liste
+        let up = ctx.animate_bool_with_time(Id::unique("title_up"), !self.jobs.is_empty(), 0.2);
+        let (low, high) = (screen.height() * 0.30, 82.0 + size * 0.4);
+        let title_y = (screen.top() + high + (low - high).max(0.0) * (1.0 - steps(up, 8.0))).round();
         let x0 = (cx - total_w / 2.0).round();
         let t_start = 0.25;
         let per = 0.045;
@@ -475,7 +433,10 @@ impl App {
             p.text(
                 Pos2::new(cx, sub_y),
                 Align2::CENTER_CENTER,
-                "YOUTUBE · TIKTOK · INSTA · X · SPOTIFY…  →  MP4 · MP3 · WAV",
+                match self.tab {
+                    Tab::Download => "YOUTUBE · TIKTOK · INSTA · X · SPOTIFY…  →  MP4 · MP3 · WAV",
+                    Tab::Upscale => "TES VIDÉOS  →  AGRANDIES PAR IA SUR TON PC, SON COMPRIS",
+                },
                 mono(16.0),
                 c,
             );
@@ -519,129 +480,36 @@ impl App {
         let half = row.width() * reveal / 2.0 + 12.0 * reveal;
         let clip = Rect::from_min_max(
             Pos2::new(row.center().x - half, row.min.y - 20.0),
-            Pos2::new(row.center().x + half, row.max.y + 20.0),
+            Pos2::new(row.center().x + half, row.max.y + 34.0),
         );
         let rp = p.with_clip_rect(clip);
         let ready = reveal >= 1.0;
 
-        // champ URL
-        let input_id = Id::unique("url");
-        let focused = ctx.memory(|m| m.has_focus(input_id));
-        let bw = if focused { 2.0 } else { 1.0 };
-        rp.rect_stroke(input_r, 0.0, Stroke::new(bw, BLACK), StrokeKind::Inside);
-        if ready {
-            let bg = ui.interact(input_r, Id::unique("url_bg"), Sense::click());
-            let inner = input_r.shrink2(Vec2::new(18.0, 0.0));
-            let te = egui::TextEdit::singleline(&mut self.url)
-                .id(input_id)
-                .frame(egui::Frame::NONE)
-                .font(mono(16.0))
-                .text_color(BLACK)
-                .hint_text(egui::RichText::new("COLLE UN LIEN (YOUTUBE, TIKTOK, INSTA, X…)").font(mono(16.0)).color(GREY))
-                .interactive(!running);
-            let te_rect = Rect::from_center_size(inner.center(), Vec2::new(inner.width(), 24.0));
-            let resp = ui.put(te_rect, te);
-            if resp.lost_focus() && ctx.input(|i| i.key_pressed(Key::Enter)) && !running {
-                self.menu_open = false;
-                self.start_download(now);
-            }
-            if bg.clicked() {
-                resp.request_focus();
-            }
-            if bg.hovered() {
-                ctx.set_cursor_icon(CursorIcon::Text);
-            }
+        match self.tab {
+            Tab::Download => self.draw_url_row(ui, &rp, row, [input_r, fmt_r, btn_r], ready, now),
+            Tab::Upscale if ready => self.draw_import(ui, row, now),
+            Tab::Upscale => {}
         }
 
-        // menu format
-        let fmt_resp = ui.interact(fmt_r, Id::unique("fmt"), Sense::click());
-        let fmt_hover = fmt_resp.hovered() && !running && ready;
-        if fmt_hover {
-            ctx.set_cursor_icon(CursorIcon::PointingHand);
-        }
-        let mut just_opened = false;
-        if fmt_resp.clicked() && !running && ready {
-            self.menu_open = !self.menu_open;
-            self.menu_t = now;
-            just_opened = true;
-        }
-        let fmt_bg = if self.menu_open { BLACK } else { WHITE };
-        let fmt_fg = if self.menu_open { WHITE } else if running { GREY } else { BLACK };
-        rp.rect_filled(fmt_r, 0.0, fmt_bg);
-        rp.rect_stroke(fmt_r, 0.0, Stroke::new(1.0, BLACK), StrokeKind::Inside);
-        rp.text(
-            Pos2::new(fmt_r.min.x + 22.0, fmt_r.center().y),
-            Align2::LEFT_CENTER,
-            self.fmt_label(),
-            mono(16.0),
-            fmt_fg,
+        // ---------- LISTE ----------
+        self.draw_tabs(ui, cx, screen.min.y + 42.0);
+        let list_r = Rect::from_min_max(
+            Pos2::new((cx - row_w / 2.0).round(), row.max.y + 44.0),
+            Pos2::new((cx + row_w / 2.0).round(), screen.max.y - 52.0),
         );
-        let chev_y = fmt_r.center().y + if fmt_hover && !self.menu_open { 2.0 } else { 0.0 };
-        chevron(&rp, Pos2::new(fmt_r.max.x - 28.0, chev_y), self.menu_open, fmt_fg);
-
-        // bouton télécharger / annuler : la face "décolle" de son ombre tramée au survol
-        let btn_resp = ui.interact(btn_r, Id::unique("btn"), Sense::click());
-        let hov = btn_resp.hovered() && ready;
-        if hov {
-            ctx.set_cursor_icon(CursorIcon::PointingHand);
-        }
-        let pressed = btn_resp.is_pointer_button_down_on();
-        let target: f32 = if pressed { 0.0 } else if hov { 4.0 } else { 0.0 };
-        let lift = ctx.animate_value_with_time(Id::unique("lift"), target, 0.08).round();
-        if lift > 0.0 {
-            dither(&rp, btn_r, 2.0);
-        }
-        let face = btn_r.translate(Vec2::new(-lift, -lift));
-        rp.rect_filled(face, 0.0, BLACK);
-        let label = if running { "ANNULER" } else { "TÉLÉCHARGER" };
-        rp.text(face.center(), Align2::CENTER_CENTER, label, mono(16.0), WHITE);
-        if btn_resp.clicked() && ready {
-            if running {
-                self.cancel();
-            } else {
-                self.menu_open = false;
-                self.start_download(now);
-            }
-        }
-
-        // case PLAYLIST ENTIÈRE
-        if ready {
-            let ty = (row.max.y + 18.0).round();
-            let bx0 = row.min.x;
-            let lbl = p.layout_no_wrap("PLAYLIST ENTIÈRE".into(), mono(13.0), BLACK);
-            let hit = Rect::from_min_max(
-                Pos2::new(bx0 - 4.0, ty - 10.0),
-                Pos2::new(bx0 + 22.0 + lbl.size().x + 4.0, ty + 10.0),
-            );
-            let pr = ui.interact(hit, Id::unique("pl"), Sense::click());
-            let col = if running { GREY } else { BLACK };
-            if pr.hovered() && !running {
-                ctx.set_cursor_icon(CursorIcon::PointingHand);
-            }
-            let bx = Rect::from_min_size(Pos2::new(bx0, ty - 6.0), Vec2::splat(12.0));
-            p.rect_stroke(bx, 0.0, Stroke::new(if pr.hovered() && !running { 2.0 } else { 1.0 }, col), StrokeKind::Inside);
-            if self.playlist {
-                p.rect_filled(bx.shrink(3.0), 0.0, col);
-            }
-            p.galley(Pos2::new(bx0 + 22.0, ty - lbl.size().y / 2.0), lbl, col);
-            if pr.clicked() && !running {
-                self.playlist = !self.playlist;
-                self.save();
-            }
-        }
-
-        // ---------- ZONE DE PROGRESSION ----------
-        let bar_top = row.max.y + 44.0;
-        self.draw_status(&ctx, ui, &p, now, dt, row, bar_top, &mut animating);
+        animating |= self.draw_jobs(ui, list_r, now, dt);
 
         // ---------- MENU DÉROULANT (au-dessus de tout) ----------
         if self.menu_open {
-            animating |= self.draw_menu(&ctx, now, fmt_r, just_opened);
+            animating |= self.draw_menu(&ctx, now, fmt_r);
         }
 
         // ---------- PIED DE PAGE ----------
         let fy = (screen.max.y - 30.0).round();
-        let dir_txt = format!("DOSSIER  {}", self.out_dir.display());
+        // chemin trop long : on garde la fin, sinon il passe sous [PARAMÈTRES]
+        let char_w = p.layout_no_wrap("0".into(), mono(13.0), GREY).size().x;
+        let room = ((w - 64.0) / char_w) as usize;
+        let dir_txt = format!("DOSSIER  {}", keep_end(&self.out_dir.display().to_string(), room.saturating_sub(53)));
         let g = p.layout_no_wrap(dir_txt, mono(13.0), GREY);
         let gw = g.size().x;
         let gh = g.size().y;
@@ -652,14 +520,14 @@ impl App {
         let ch_r = Rect::from_min_size(Pos2::new(dir_pos.x + gw + 14.0, fy - csz.y / 2.0), csz)
             .expand(4.0);
         let ch_resp = ui.interact(ch_r, Id::unique("chdir"), Sense::click());
-        if ch_resp.hovered() && !running {
+        if ch_resp.hovered() {
             ctx.set_cursor_icon(CursorIcon::PointingHand);
             p.rect_filled(ch_r, 0.0, BLACK);
             p.galley(ch_r.min + Vec2::splat(4.0), chg, WHITE);
         } else {
             p.galley(ch_r.min + Vec2::splat(4.0), chg, BLACK);
         }
-        if ch_resp.clicked() && !running {
+        if ch_resp.clicked() {
             if let Some(d) = rfd::FileDialog::new().set_directory(&self.out_dir).pick_folder() {
                 self.out_dir = d;
                 self.save();
@@ -708,195 +576,121 @@ impl App {
             }
         }
 
-        if animating || running {
+        if animating {
             ctx.request_repaint();
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn draw_status(
+    /// Ligne de l'onglet TÉLÉCHARGER : lien, format, bouton, case playlist.
+    fn draw_url_row(
         &mut self,
-        ctx: &egui::Context,
         ui: &mut egui::Ui,
-        p: &egui::Painter,
-        now: f64,
-        dt: f32,
+        rp: &egui::Painter,
         row: Rect,
-        top: f32,
-        animating: &mut bool,
+        [input_r, fmt_r, btn_r]: [Rect; 3],
+        ready: bool,
+        now: f64,
     ) {
-        let s = self.shared.lock().map(|s| s.clone()).unwrap_or_default();
-        let cell_w = 10.0;
-        let gap = 4.0;
-        let cell_h = 14.0;
-        let cells = ((row.width() + gap) / (cell_w + gap)).floor() as usize;
-        let bar_w = cells as f32 * (cell_w + gap) - gap;
-        let bx = (row.center().x - bar_w / 2.0).round();
-        let by = (top + 22.0).round();
-        let cell = |i: usize| {
-            Rect::from_min_size(
-                Pos2::new(bx + i as f32 * (cell_w + gap), by),
-                Vec2::new(cell_w, cell_h),
-            )
-        };
+        let ctx = ui.ctx().clone();
+        // champ URL
+        let input_id = Id::unique("url");
+        let focused = ctx.memory(|m| m.has_focus(input_id));
+        let bw = if focused { 2.0 } else { 1.0 };
+        rp.rect_stroke(input_r, 0.0, Stroke::new(bw, BLACK), StrokeKind::Inside);
+        if ready {
+            let bg = ui.interact(input_r, Id::unique("url_bg"), Sense::click());
+            let inner = input_r.shrink2(Vec2::new(18.0, 0.0));
+            let te = egui::TextEdit::singleline(&mut self.url)
+                .id(input_id)
+                .frame(egui::Frame::NONE)
+                .font(mono(16.0))
+                .text_color(BLACK)
+                .hint_text(egui::RichText::new("COLLE UN LIEN (YOUTUBE, TIKTOK, INSTA, X…)").font(mono(16.0)).color(GREY));
+            let te_rect = Rect::from_center_size(inner.center(), Vec2::new(inner.width(), 24.0));
+            let resp = ui.put(te_rect, te);
+            if resp.lost_focus() && ctx.input(|i| i.key_pressed(Key::Enter)) {
+                self.submit(now);
+                resp.request_focus();
+            }
+            if bg.clicked() {
+                resp.request_focus();
+            }
+            if bg.hovered() {
+                ctx.set_cursor_icon(CursorIcon::Text);
+            }
+        }
 
-        match &self.phase {
-            Phase::Idle => {}
-            Phase::Running => {
-                // le pourcentage affiché rattrape la vraie valeur, puis est découpé en cases
-                let target = s.pct.clamp(0.0, 1.0);
-                self.shown_pct += (target - self.shown_pct) * (1.0 - (-dt * 8.0).exp());
-                let lit = (self.shown_pct * cells as f32).floor() as usize;
-                let head_on = ((now * 6.0) as i64) % 2 == 0;
-                let k = ((now * 22.0) as usize) % (cells + 6);
-                for i in 0..cells {
-                    let on = if s.busy_bar {
-                        !(i + 4 >= k && i < k)
-                    } else {
-                        i < lit || (i == lit && head_on)
-                    };
-                    p.rect_filled(cell(i), 0.0, if on { BLACK } else { LIGHT });
-                }
-                let left = if s.title.is_empty() { s.label.clone() } else { clip(&s.title, 54) };
-                p.text(Pos2::new(bx, top), Align2::LEFT_CENTER, left, mono(14.0), BLACK);
-                let pct_txt = if s.busy_bar {
-                    "···".to_string()
-                } else {
-                    format!("{:03}%", (self.shown_pct * 100.0).round() as i32)
-                };
-                p.text(
-                    Pos2::new(bx + bar_w, top),
-                    Align2::RIGHT_CENTER,
-                    pct_txt,
-                    mono(14.0),
-                    BLACK,
-                );
-                let info = if s.info.is_empty() {
-                    s.label.clone()
-                } else {
-                    format!("{} · {}", s.label, s.info)
-                };
-                p.text(
-                    Pos2::new(bx, by + cell_h + 18.0),
-                    Align2::LEFT_CENTER,
-                    info,
-                    mono(13.0),
-                    GREY,
-                );
+        // menu format
+        let fmt_resp = ui.interact(fmt_r, Id::unique("fmt"), Sense::click());
+        let fmt_hover = fmt_resp.hovered() && ready;
+        if fmt_hover {
+            ctx.set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if fmt_resp.clicked() && ready {
+            self.menu_open = !self.menu_open;
+            self.menu_t = now;
+        }
+        let fmt_bg = if self.menu_open { BLACK } else { WHITE };
+        let fmt_fg = if self.menu_open { WHITE } else { BLACK };
+        rp.rect_filled(fmt_r, 0.0, fmt_bg);
+        rp.rect_stroke(fmt_r, 0.0, Stroke::new(1.0, BLACK), StrokeKind::Inside);
+        rp.text(
+            Pos2::new(fmt_r.min.x + 22.0, fmt_r.center().y),
+            Align2::LEFT_CENTER,
+            self.fmt_label(),
+            mono(16.0),
+            fmt_fg,
+        );
+        let chev_y = fmt_r.center().y + if fmt_hover && !self.menu_open { 2.0 } else { 0.0 };
+        chevron(rp, Pos2::new(fmt_r.max.x - 28.0, chev_y), self.menu_open, fmt_fg);
+
+        // bouton télécharger : la face "décolle" de son ombre tramée au survol
+        let btn_resp = ui.interact(btn_r, Id::unique("btn"), Sense::click());
+        let hov = btn_resp.hovered() && ready;
+        if hov {
+            ctx.set_cursor_icon(CursorIcon::PointingHand);
+        }
+        let pressed = btn_resp.is_pointer_button_down_on();
+        let target: f32 = if pressed { 0.0 } else if hov { 4.0 } else { 0.0 };
+        let lift = ctx.animate_value_with_time(Id::unique("lift"), target, 0.08).round();
+        if lift > 0.0 {
+            dither(rp, btn_r, 2.0);
+        }
+        let face = btn_r.translate(Vec2::new(-lift, -lift));
+        rp.rect_filled(face, 0.0, BLACK);
+        rp.text(face.center(), Align2::CENTER_CENTER, "TÉLÉCHARGER", mono(16.0), WHITE);
+        if btn_resp.clicked() && ready {
+            self.submit(now);
+        }
+
+        // case PLAYLIST ENTIÈRE
+        if ready {
+            let ty = (row.max.y + 18.0).round();
+            let bx0 = row.min.x;
+            let lbl = rp.layout_no_wrap("PLAYLIST ENTIÈRE".into(), mono(13.0), BLACK);
+            let hit = Rect::from_min_max(
+                Pos2::new(bx0 - 4.0, ty - 10.0),
+                Pos2::new(bx0 + 22.0 + lbl.size().x + 4.0, ty + 10.0),
+            );
+            let pr = ui.interact(hit, Id::unique("pl"), Sense::click());
+            if pr.hovered() {
+                ctx.set_cursor_icon(CursorIcon::PointingHand);
             }
-            Phase::Done { t, file, size } => {
-                let t = *t;
-                let k = now - t;
-                // flashs inversés, puis la barre éclate en pixels
-                if k < 0.42 {
-                    *animating = true;
-                    let flash = ((k / 0.07) as i64) % 2 == 1;
-                    for i in 0..cells {
-                        p.rect_filled(cell(i), 0.0, if flash { LIGHT } else { BLACK });
-                    }
-                } else if !self.burst_done {
-                    self.burst_done = true;
-                    for i in 0..cells {
-                        let c = cell(i);
-                        for _ in 0..2 {
-                            self.particles.push(Particle {
-                                pos: Pos2::new(
-                                    c.min.x + fastrand::f32() * cell_w,
-                                    c.min.y + fastrand::f32() * cell_h,
-                                ),
-                                vel: Vec2::new(
-                                    (fastrand::f32() - 0.5) * 280.0,
-                                    -160.0 - fastrand::f32() * 340.0,
-                                ),
-                                size: if fastrand::bool() { 4.0 } else { 6.0 },
-                            });
-                        }
-                    }
-                }
-                let name = file
-                    .as_ref()
-                    .and_then(|f| f.file_name())
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| s.title.clone());
-                let a = steps(prog(now, t + 0.42, 0.2), 4.0);
-                if a < 1.0 {
-                    *animating = true;
-                }
-                if a > 0.0 {
-                    let c = Color32::from_black_alpha((a * 255.0) as u8);
-                    p.text(
-                        Pos2::new(row.center().x, by + 6.0),
-                        Align2::CENTER_CENTER,
-                        match size {
-                            Some(sz) => format!("TERMINÉ  {}  ·  {sz}", clip(&name, 48)),
-                            None => format!("TERMINÉ  {}", clip(&name, 56)),
-                        },
-                        mono(14.0),
-                        c,
-                    );
-                    if !s.note.is_empty() {
-                        let g = Color32::from_rgba_unmultiplied(GREY.r(), GREY.g(), GREY.b(), (a * 255.0) as u8);
-                        p.text(
-                            Pos2::new(row.center().x, by + 23.0),
-                            Align2::CENTER_CENTER,
-                            clip(&s.note, 70),
-                            mono(11.0),
-                            g,
-                        );
-                    }
-                    let og = p.layout_no_wrap("[OUVRIR LE DOSSIER]".into(), mono(13.0), BLACK);
-                    let r = Rect::from_center_size(Pos2::new(row.center().x, by + 42.0), og.size())
-                        .expand(5.0);
-                    let resp = ui.interact(r, Id::unique("open"), Sense::click());
-                    let col = if resp.hovered() {
-                        ctx.set_cursor_icon(CursorIcon::PointingHand);
-                        p.rect_filled(r, 0.0, BLACK);
-                        WHITE
-                    } else {
-                        c
-                    };
-                    p.galley(r.min + Vec2::splat(5.0), og, col);
-                    if resp.clicked() {
-                        open_folder(file.as_ref(), &self.out_dir);
-                    }
-                }
+            let bx = Rect::from_min_size(Pos2::new(bx0, ty - 6.0), Vec2::splat(12.0));
+            rp.rect_stroke(bx, 0.0, Stroke::new(if pr.hovered() { 2.0 } else { 1.0 }, BLACK), StrokeKind::Inside);
+            if self.playlist {
+                rp.rect_filled(bx.shrink(3.0), 0.0, BLACK);
             }
-            Phase::Error { t, msg } => {
-                let a = steps(prog(now, *t, 0.2), 4.0);
-                if a < 1.0 {
-                    *animating = true;
-                }
-                let c = Color32::from_black_alpha((a * 255.0) as u8);
-                p.text(
-                    Pos2::new(row.center().x, by + 6.0),
-                    Align2::CENTER_CENTER,
-                    format!("ERREUR  {msg}"),
-                    mono(14.0),
-                    c,
-                );
-            }
-            Phase::Cancelled { t } => {
-                let t = *t;
-                if now - t < 1.6 {
-                    *animating = true;
-                    let a = 1.0 - steps(prog(now, t + 1.2, 0.4), 4.0);
-                    let c = Color32::from_black_alpha((a * 255.0) as u8);
-                    p.text(
-                        Pos2::new(row.center().x, by + 6.0),
-                        Align2::CENTER_CENTER,
-                        "ANNULÉ",
-                        mono(14.0),
-                        c,
-                    );
-                } else {
-                    self.phase = Phase::Idle;
-                }
+            rp.galley(Pos2::new(bx0 + 22.0, ty - lbl.size().y / 2.0), lbl, BLACK);
+            if pr.clicked() {
+                self.playlist = !self.playlist;
+                self.save();
             }
         }
     }
 
     /// Renvoie true tant que l'animation d'ouverture tourne.
-    fn draw_menu(&mut self, ctx: &egui::Context, now: f64, fmt_r: Rect, just_opened: bool) -> bool {
+    fn draw_menu(&mut self, ctx: &egui::Context, now: f64, fmt_r: Rect) -> bool {
         let lp = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, Id::unique("menu")));
         let item_h = 44.0;
         let head_h = 24.0;
@@ -921,7 +715,7 @@ impl App {
         let full = Rect::from_min_size(Pos2::new(x0, y0), Vec2::new(menu_w, total_h));
 
         let pointer = ctx.input(|i| i.pointer.hover_pos());
-        let clicked = ctx.input(|i| i.pointer.primary_clicked()) && !just_opened;
+        let clicked = ctx.input(|i| i.pointer.primary_clicked()) && now > self.menu_t;
         let mut pick_fmt = None;
         let mut pick_q = None;
         let mut pick_up = None;
@@ -1152,6 +946,15 @@ fn clip(s: &str, n: usize) -> String {
     }
 }
 
+/// Coupe le début : pour un chemin, la fin est la partie utile.
+fn keep_end(s: &str, n: usize) -> String {
+    let len = s.chars().count();
+    if len <= n {
+        return s.to_string();
+    }
+    format!("…{}", s.chars().skip(len + 1 - n.max(1)).collect::<String>())
+}
+
 fn open_folder(file: Option<&PathBuf>, dir: &std::path::Path) {
     let mut cmd = std::process::Command::new("explorer");
     match file {
@@ -1187,6 +990,8 @@ struct Config {
     name_tpl: String,
     target_mb: u32,
     auto_update: bool,
+    max_par: u32,
+    up_level: Upscale,
 }
 
 /// Le poids correspond à une des puces des paramètres.
@@ -1206,6 +1011,8 @@ fn load_config() -> Config {
         name_tpl: download::DEFAULT_NAME.into(),
         target_mb: 0,
         auto_update: true,
+        max_par: 0,
+        up_level: Upscale::X2,
     };
     if let Ok(txt) = std::fs::read_to_string(config_path()) {
         for line in txt.lines() {
@@ -1237,6 +1044,10 @@ fn load_config() -> Config {
                 c.target_mb = v.trim().parse().unwrap_or(0);
             } else if let Some(v) = line.strip_prefix("upd=") {
                 c.auto_update = v.trim() != "0";
+            } else if let Some(v) = line.strip_prefix("par=") {
+                c.max_par = v.trim().parse().unwrap_or(0);
+            } else if let Some(v) = line.strip_prefix("uplevel=") {
+                c.up_level = Upscale::from_key(v.trim()).filter(|u| *u != Upscale::Off).unwrap_or(c.up_level);
             }
         }
     }
@@ -1248,7 +1059,7 @@ fn save_config(c: &Config) {
     let _ = std::fs::write(
         config_path(),
         format!(
-            "dir={}\nfmt={}\nq={}\npl={}\nup={}\nmodel={}\napi={}\nname={}\ntarget={}\nupd={}\n",
+            "dir={}\nfmt={}\nq={}\npl={}\nup={}\nmodel={}\napi={}\nname={}\ntarget={}\nupd={}\npar={}\nuplevel={}\n",
             c.dir.display(),
             c.fmt.key(),
             c.quality.key(),
@@ -1258,7 +1069,9 @@ fn save_config(c: &Config) {
             c.api_key.as_deref().unwrap_or(""),
             c.name_tpl,
             c.target_mb,
-            if c.auto_update { 1 } else { 0 }
+            if c.auto_update { 1 } else { 0 },
+            c.max_par,
+            c.up_level.key()
         ),
     );
 }

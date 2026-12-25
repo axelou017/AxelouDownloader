@@ -4,9 +4,11 @@ use super::*;
 use update::UpdState;
 
 const TARGETS: [u32; 6] = [0, 10, 25, 50, 100, 250];
+/// Choix de téléchargements simultanés (0 = sans limite).
+const PARALLEL: [u32; 6] = [0, 1, 2, 3, 5, 8];
 
 /// Bouton puce : cadre noir, plein noir si choisi ou survolé.
-fn chip(ui: &mut egui::Ui, r: Rect, id: Id, label: &str, on: bool, enabled: bool) -> bool {
+pub(crate) fn chip(ui: &mut egui::Ui, r: Rect, id: Id, label: &str, on: bool, enabled: bool) -> bool {
     let resp = ui.interact(r, id, Sense::click());
     let hov = resp.hovered() && enabled;
     if hov {
@@ -22,7 +24,7 @@ fn chip(ui: &mut egui::Ui, r: Rect, id: Id, label: &str, on: bool, enabled: bool
 }
 
 /// Bouton texte entre crochets, inversé au survol. `pos` = bord gauche, milieu.
-fn bracket(ui: &mut egui::Ui, pos: Pos2, id: Id, label: &str, enabled: bool) -> (bool, Rect) {
+pub(crate) fn bracket(ui: &mut egui::Ui, pos: Pos2, id: Id, label: &str, enabled: bool) -> (bool, Rect) {
     let g = ui.painter().layout_no_wrap(format!("[{label}]"), mono(13.0), BLACK);
     let r = Rect::from_min_size(Pos2::new(pos.x, pos.y - g.size().y / 2.0), g.size()).expand(4.0);
     let resp = ui.interact(r, id, Sense::click());
@@ -40,12 +42,12 @@ fn bracket(ui: &mut egui::Ui, pos: Pos2, id: Id, label: &str, enabled: bool) -> 
     (resp.clicked() && enabled, r)
 }
 
-fn text_w(ui: &egui::Ui, s: &str, size: f32) -> f32 {
+pub(crate) fn text_w(ui: &egui::Ui, s: &str, size: f32) -> f32 {
     ui.painter().layout_no_wrap(s.to_string(), mono(size), BLACK).size().x
 }
 
 /// Rangée de puces qui passe à la ligne. Renvoie l'index cliqué et le bas de la rangée.
-fn chip_row(
+pub(crate) fn chip_row(
     ui: &mut egui::Ui,
     x0: f32,
     y: f32,
@@ -73,7 +75,7 @@ fn chip_row(
     (hit, y + h)
 }
 
-fn header(ui: &egui::Ui, x: f32, y: f32, s: &str) {
+pub(crate) fn header(ui: &egui::Ui, x: f32, y: f32, s: &str) {
     ui.painter().text(Pos2::new(x, y), Align2::LEFT_TOP, s, mono(11.0), GREY);
 }
 
@@ -107,7 +109,7 @@ impl App {
     /// Dessine l'écran PARAMÈTRES. Renvoie true tant qu'il s'anime.
     pub(crate) fn draw_settings(&mut self, ctx: &egui::Context, now: f64, screen: Rect) -> bool {
         let mut animating = false;
-        let running = self.phase == Phase::Running;
+        let running = self.busy();
         egui::Area::new(Id::new("settings"))
             .order(egui::Order::Foreground)
             .fixed_pos(screen.min)
@@ -147,15 +149,9 @@ impl App {
                 y += 26.0;
                 let cw = text_w(ui, "[CHANGER]", 13.0) + 8.0;
                 let max_chars = (((col_w - cw - 12.0) / 7.8).floor() as usize).max(8);
-                let dir = self.out_dir.display().to_string();
-                let dir = if dir.chars().count() > max_chars {
-                    let tail: String = dir.chars().rev().take(max_chars - 1).collect::<Vec<_>>().into_iter().rev().collect();
-                    format!("…{tail}")
-                } else {
-                    dir
-                };
+                let dir = keep_end(&self.out_dir.display().to_string(), max_chars);
                 ui.painter().text(Pos2::new(lx, y), Align2::LEFT_CENTER, dir, mono(13.0), BLACK);
-                let (chg, _) = bracket(ui, Pos2::new(lmax - cw + 4.0, y), Id::new("set_dir"), "CHANGER", !running);
+                let (chg, _) = bracket(ui, Pos2::new(lmax - cw + 4.0, y), Id::new("set_dir"), "CHANGER", true);
                 if chg {
                     if let Some(d) = rfd::FileDialog::new().set_directory(&self.out_dir).pick_folder() {
                         self.out_dir = d;
@@ -240,6 +236,22 @@ impl App {
                         GREY,
                     );
                 }
+
+                y = bottom + 18.0;
+                header(ui, lx, y, "TÉLÉCHARGEMENTS EN MÊME TEMPS");
+                y += 18.0;
+                let items: Vec<(String, bool)> = PARALLEL
+                    .iter()
+                    .map(|&n| (if n == 0 { "SANS LIMITE".to_string() } else { n.to_string() }, self.max_par == n))
+                    .collect();
+                let aw = text_w(ui, "[AUTO]", 13.0) + 8.0;
+                let (hit, bottom) = chip_row(ui, lx, y, lmax, "set_par", &items, true);
+                let (auto, _) = bracket(ui, Pos2::new(lmax - aw + 4.0, y - 11.0), Id::new("set_par_auto"), "AUTO", true);
+                let pick = if auto { Some(jobs::auto_parallel()) } else { hit.map(|i| PARALLEL[i]) };
+                if let Some(n) = pick {
+                    self.max_par = n;
+                    self.save();
+                }
                 let left_bottom = bottom;
 
                 // ================= COLONNE DROITE =================
@@ -248,7 +260,7 @@ impl App {
                 y += 18.0;
                 let items: Vec<(String, bool)> =
                     Quality::ALL.iter().map(|q| (q.name().to_string(), *q == self.quality)).collect();
-                let (hit, bottom) = chip_row(ui, rx, y, rmax, "set_q", &items, !running);
+                let (hit, bottom) = chip_row(ui, rx, y, rmax, "set_q", &items, true);
                 if let Some(i) = hit {
                     self.quality = Quality::ALL[i];
                     self.save();
@@ -258,7 +270,7 @@ impl App {
                 y += 18.0;
                 let items: Vec<(String, bool)> =
                     Upscale::ALL.iter().map(|u| (u.name().to_string(), *u == self.upscale)).collect();
-                let (hit, bottom) = chip_row(ui, rx, y, rmax, "set_up", &items, !running);
+                let (hit, bottom) = chip_row(ui, rx, y, rmax, "set_up", &items, true);
                 if let Some(i) = hit {
                     self.upscale = Upscale::ALL[i];
                     self.save();
@@ -269,7 +281,7 @@ impl App {
                 y += 18.0;
                 let items: Vec<(String, bool)> =
                     LocalModel::ALL.iter().map(|m| (m.name().to_string(), *m == self.model)).collect();
-                let (hit, bottom) = chip_row(ui, rx, y, rmax, "set_model", &items, !running);
+                let (hit, bottom) = chip_row(ui, rx, y, rmax, "set_model", &items, true);
                 if let Some(i) = hit {
                     self.model = LocalModel::ALL[i];
                     self.save();
@@ -349,7 +361,7 @@ impl App {
                 ui.painter().text(Pos2::new(rx, y), Align2::LEFT_CENTER, line, mono(11.0), if strong { BLACK } else { GREY });
                 match &st {
                     UpdState::Available { url, .. } => {
-                        let l = if running { "APRÈS LE TÉLÉCHARGEMENT" } else { "INSTALLER" };
+                        let l = if running { "QUAND LA LISTE EST FINIE" } else { "INSTALLER" };
                         let iw = text_w(ui, &format!("[{l}]"), 13.0) + 8.0;
                         let (ic, _) = bracket(ui, Pos2::new(rmax - iw + 4.0, y), Id::new("set_inst"), l, !running);
                         if ic {
@@ -442,7 +454,7 @@ impl App {
         if !show {
             return false;
         }
-        let running = self.phase == Phase::Running;
+        let running = self.busy();
         let bar = Rect::from_min_size(screen.min, Vec2::new(screen.width(), 34.0));
         // le bandeau capte les clics de sa zone
         ui.interact(bar, Id::new("upd_bar"), Sense::click());
@@ -474,7 +486,7 @@ impl App {
         // boutons blancs, inversés au survol
         let mut x = bar.max.x - 32.0;
         let labels: Vec<&str> = match &st {
-            UpdState::Available { .. } => vec!["PLUS TARD", if running { "APRÈS LE TÉLÉCHARGEMENT" } else { "METTRE À JOUR" }],
+            UpdState::Available { .. } => vec!["PLUS TARD", if running { "QUAND LA LISTE EST FINIE" } else { "METTRE À JOUR" }],
             _ => vec!["FERMER", "PAGE GITHUB"],
         };
         for (i, l) in labels.iter().enumerate() {

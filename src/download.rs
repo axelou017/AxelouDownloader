@@ -4,7 +4,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 
 #[cfg(windows)]
@@ -249,8 +249,61 @@ fn bin_dir() -> PathBuf {
     data_dir().join("bin")
 }
 
-fn tmp_dir() -> PathBuf {
+thread_local! {
+    /// Chaque tâche tourne dans son propre thread : ce nom isole son dossier temporaire.
+    static JOB: String = format!("{:016x}", fastrand::u64(..));
+}
+
+fn tmp_root() -> PathBuf {
     data_dir().join("tmp")
+}
+
+fn tmp_dir() -> PathBuf {
+    JOB.with(|j| tmp_root().join(j))
+}
+
+/// Restes d'une session coupée net. À appeler avant de lancer la moindre tâche.
+pub fn clean_tmp() {
+    let _ = std::fs::remove_dir_all(tmp_root());
+}
+
+/// Une seule installation d'outil à la fois.
+static SETUP: Mutex<()> = Mutex::new(());
+/// Une seule conversion ou compression à la fois : elle prend déjà toute la machine.
+static CONVERT: Mutex<()> = Mutex::new(());
+
+/// Attend son tour, en restant annulable.
+fn turn(lock: &'static Mutex<()>, h: &Handle, label: &str) -> Result<MutexGuard<'static, ()>, String> {
+    let mut shown = false;
+    loop {
+        if cancelled(h) {
+            return Err("__CANCEL__".into());
+        }
+        if let Ok(g) = lock.try_lock() {
+            return Ok(g);
+        }
+        if !shown {
+            shown = true;
+            set(h, |s| {
+                s.label = label.into();
+                s.busy_bar = true;
+                s.info.clear();
+            });
+        }
+        thread::sleep(std::time::Duration::from_millis(150));
+    }
+}
+
+fn cancelled(h: &Handle) -> bool {
+    h.lock().map(|s| s.cancel).unwrap_or(false)
+}
+
+/// Note le programme lancé, et l'arrête tout de suite si l'annulation est arrivée juste avant.
+fn track(h: &Handle, pid: u32) {
+    set(h, |s| s.pid = Some(pid));
+    if cancelled(h) {
+        kill_tree(pid);
+    }
 }
 
 fn find_tool(name: &str) -> Option<PathBuf> {
@@ -332,6 +385,7 @@ fn http_download(url: &str, dest: &Path, h: &Handle, label: &str) -> Result<(), 
 }
 
 fn ensure_ytdlp(h: &Handle) -> Result<PathBuf, String> {
+    let _g = turn(&SETUP, h, "ATTENTE DE L'INSTALLATION")?;
     if let Some(p) = find_tool("yt-dlp.exe") {
         return Ok(p);
     }
@@ -342,6 +396,7 @@ fn ensure_ytdlp(h: &Handle) -> Result<PathBuf, String> {
 }
 
 fn ensure_ffmpeg(h: &Handle) -> Result<PathBuf, String> {
+    let _g = turn(&SETUP, h, "ATTENTE DE L'INSTALLATION")?;
     if let Some(p) = find_tool("ffmpeg.exe") {
         return Ok(p);
     }
@@ -378,6 +433,7 @@ const DENO_URL: &str = "https://github.com/denoland/deno/releases/latest/downloa
 /// Deno aide yt-dlp à lire YouTube en haute définition.
 /// S'il ne s'installe pas, on continue sans lui.
 fn ensure_deno(h: &Handle) -> Option<PathBuf> {
+    let _g = turn(&SETUP, h, "ATTENTE DE L'INSTALLATION").ok()?;
     if let Some(p) = find_tool("deno.exe") {
         return Some(p);
     }
@@ -533,6 +589,7 @@ fn fix_video(file: &Path, ffmpeg: &Path, h: &Handle, i: usize, n: usize) -> Resu
     if p.vcodec.is_empty() || p.vcodec == want {
         return Ok(());
     }
+    let _g = turn(&CONVERT, h, "ATTENTE DE LA CONVERSION")?;
     set(h, |s| {
         s.label = "PRÉPARATION CONVERSION".into();
         s.busy_bar = true;
@@ -553,7 +610,7 @@ fn fix_video(file: &Path, ffmpeg: &Path, h: &Handle, i: usize, n: usize) -> Resu
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     hidden(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| format!("Impossible de lancer ffmpeg ({e})"))?;
-    set(h, |s| s.pid = Some(child.id()));
+    track(h, child.id());
 
     let base = if enc == Enc::Cpu { "CONVERSION" } else { "CONVERSION GPU" };
     let label = if n > 1 { format!("{base} {}/{n}", i + 1) } else { base.to_string() };
@@ -631,8 +688,8 @@ fn ffmpeg_step(mut cmd: Command, dur: f64, h: &Handle, label: &str, from: f64, s
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     hidden(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| format!("Impossible de lancer ffmpeg ({e})"))?;
+    track(h, child.id());
     set(h, |s| {
-        s.pid = Some(child.id());
         s.label = label.to_string();
         s.busy_bar = false;
     });
@@ -680,6 +737,7 @@ fn shrink(file: &Path, fmt: Fmt, ffmpeg: &Path, target_mb: u32, h: &Handle, i: u
     if p.duration <= 0.0 {
         return Ok(());
     }
+    let _g = turn(&CONVERT, h, "ATTENTE DE LA COMPRESSION")?;
     set(h, |s| {
         s.label = "COMPRESSION".into();
         s.busy_bar = true;
@@ -813,6 +871,10 @@ fn friendly_error(raw: &str) -> String {
         "VIDÉO INDISPONIBLE OU PRIVÉE".into()
     } else if l.contains("confirm your age") || l.contains("age-restricted") {
         "VIDÉO AVEC LIMITE D'ÂGE".into()
+    } else if l.contains("http error 404") || l.contains("http error 410") {
+        "PAGE OU VIDÉO INTROUVABLE".into()
+    } else if l.contains("http error") {
+        "LE SITE REFUSE LE TÉLÉCHARGEMENT".into()
     } else if l.contains("unable to download webpage") || l.contains("getaddrinfo") {
         "PAS DE CONNEXION INTERNET".into()
     } else if l.contains("ffmpeg") && l.contains("not found") {
@@ -829,8 +891,36 @@ fn friendly_error(raw: &str) -> String {
 }
 
 pub fn start(url: String, fmt: Fmt, opts: Opts, out_dir: PathBuf, h: Handle) {
+    spawn(h, move |h| run(&url, fmt, opts, &out_dir, h));
+}
+
+/// Agrandit une vidéo du PC ; l'original n'est jamais touché.
+pub fn start_upscale(file: PathBuf, opts: Opts, out_dir: PathBuf, h: Handle) {
+    spawn(h, move |h| {
+        let ffmpeg = ensure_ffmpeg(h)?;
+        std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(tmp_dir()).map_err(|e| e.to_string())?;
+        let stem = file.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let dest = free_name(&out_dir, &format!("{stem}_{}", opts.upscale.name()));
+        upscale::import(&file, &dest, &ffmpeg, &opts, h)?;
+        Ok(Some(dest))
+    });
+}
+
+/// Premier nom libre : « clip_X2.mp4 », puis « clip_X2 (2).mp4 »…
+fn free_name(dir: &Path, base: &str) -> PathBuf {
+    let mut p = dir.join(format!("{base}.mp4"));
+    let mut k = 2;
+    while p.exists() {
+        p = dir.join(format!("{base} ({k}).mp4"));
+        k += 1;
+    }
+    p
+}
+
+fn spawn(h: Handle, work: impl FnOnce(&Handle) -> Result<Option<PathBuf>, String> + Send + 'static) {
     thread::spawn(move || {
-        let res = run(&url, fmt, opts, &out_dir, &h);
+        let res = work(&h);
         let _ = std::fs::remove_dir_all(tmp_dir());
         set(&h, |s| {
             s.pid = None;
@@ -937,7 +1027,7 @@ fn run(url: &str, fmt: Fmt, opts: Opts, out_dir: &Path, h: &Handle) -> Result<Op
     hidden(&mut cmd);
 
     let mut child = cmd.spawn().map_err(|e| format!("Impossible de lancer yt-dlp ({e})"))?;
-    set(h, |s| s.pid = Some(child.id()));
+    track(h, child.id());
 
     let (tx, rx) = mpsc::channel::<(bool, String)>();
     for (is_err, stream) in [
@@ -1270,4 +1360,34 @@ fn tag_file(file: &Path, t: &SpotifyTrack, fmt: Fmt, ffmpeg: &Path) {
         return;
     }
     let _ = std::fs::remove_file(&out);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upscale_never_overwrites() {
+        let d = tmp_dir();
+        std::fs::create_dir_all(&d).unwrap();
+        assert_eq!(free_name(&d, "clip_X2"), d.join("clip_X2.mp4"));
+        std::fs::write(d.join("clip_X2.mp4"), "x").unwrap();
+        assert_eq!(free_name(&d, "clip_X2"), d.join("clip_X2 (2).mp4"));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn each_job_has_its_own_tmp() {
+        assert_ne!(tmp_dir(), thread::spawn(tmp_dir).join().unwrap());
+        assert_eq!(tmp_dir(), tmp_dir());
+    }
+
+    #[test]
+    fn waiting_can_be_cancelled() {
+        static L: Mutex<()> = Mutex::new(());
+        let _held = L.lock().unwrap();
+        let h: Handle = Default::default();
+        set(&h, |s| s.cancel = true);
+        assert!(turn(&L, &h, "").is_err());
+    }
 }
